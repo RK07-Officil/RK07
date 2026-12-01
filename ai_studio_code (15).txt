@@ -1,0 +1,126 @@
+interface LaunchSplashProps {
+  progress: number;
+}
+
+const RADIAL_BARS = 36;
+
+export function LaunchSplash({ progress }: LaunchSplashProps) {
+  return (
+    <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-[var(--rk-bg)] px-6 text-[var(--rk-text)]">
+      {/* Subtle soundwave ambient halo using theme accent */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute h-[420px] w-[420px] rounded-full opacity-20 blur-[90px]"
+        style={{ backgroundColor: 'var(--rk-accent)' }}
+      />
+
+      {/* Horizontal Glowing Soundwaves radiating behind center emblem */}
+      <svg
+        aria-hidden="true"
+        viewBox="0 0 800 180"
+        className="pointer-events-none absolute w-full max-w-4xl opacity-45"
+        style={{
+          filter: 'drop-shadow(0 0 14px var(--rk-accent))',
+        }}
+      >
+        <path
+          d="M 0 90 Q 80 35, 160 90 T 320 90 T 480 90 T 640 90 T 800 90"
+          fill="none"
+          stroke="var(--rk-accent)"
+          strokeWidth="2"
+          className="animate-[pulse_2.2s_ease-in-out_infinite]"
+        />
+        <path
+          d="M 0 90 Q 100 145, 200 90 T 400 90 T 600 90 T 800 90"
+          fill="none"
+          stroke="var(--rk-accent-secondary)"
+          strokeWidth="1.5"
+          strokeOpacity="0.6"
+          className="animate-[pulse_2.8s_ease-in-out_infinite]"
+        />
+      </svg>
+
+      {/* Center Circular Equalizer Rings & Emerging RK07 Logo */}
+      <div className="relative z-10 flex flex-col items-center">
+        <div className="relative flex h-64 w-64 items-center justify-center sm:h-72 sm:w-72">
+          {/* Outer Pulsing Ring 1 */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 rounded-full border border-[var(--rk-accent)]/25 animate-[ping_2.4s_cubic-bezier(0,0,0.2,1)_infinite]"
+          />
+          {/* Pulsing Ring 2 */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-5 rounded-full border border-[var(--rk-accent)]/40 animate-[pulse_1.8s_ease-in-out_infinite]"
+          />
+
+          {/* 36 Radial Circular Equalizer Bars */}
+          <div
+            aria-hidden="true"
+            className="absolute inset-3 animate-[spin_18s_linear_infinite]"
+          >
+            {Array.from({ length: RADIAL_BARS }).map((_, idx) => {
+              const angle = (idx / RADIAL_BARS) * 360;
+              const barLen = 10 + ((idx * 7) % 16);
+              return (
+                <div
+                  key={idx}
+                  className="absolute left-1/2 top-0 origin-[50%_116px] sm:origin-[50%_132px]"
+                  style={{
+                    transform: `translateX(-50%) rotate(${angle}deg)`,
+                  }}
+                >
+                  <div
+                    className="w-[3px] rounded-full transition-all"
+                    style={{
+                      height: `${barLen}px`,
+                      backgroundColor:
+                        idx % 3 === 0
+                          ? 'var(--rk-accent)'
+                          : 'var(--rk-accent-secondary)',
+                      opacity: idx % 2 === 0 ? 0.85 : 0.45,
+                      boxShadow:
+                        idx % 3 === 0 ? '0 0 8px var(--rk-accent)' : 'none',
+                    }}
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Inner Core Emblem with Bold RK07 Emerging */}
+          <div
+            className="relative flex h-36 w-36 flex-col items-center justify-center rounded-full border border-[var(--rk-border-strong)] bg-[var(--rk-surface)] shadow-xl transition-transform duration-700 sm:h-40 sm:w-40"
+            style={{
+              transform: `scale(${0.88 + (progress / 100) * 0.12})`,
+              boxShadow: '0 0 36px -8px var(--rk-accent)',
+            }}
+          >
+            <span className="font-display text-4xl font-extrabold tracking-tight text-[var(--rk-text)] sm:text-5xl">
+              RK07
+            </span>
+            <span className="mt-1 text-[10px] font-semibold tracking-[0.24em] text-[var(--rk-text-muted)]">
+              AUDIO STUDIO
+            </span>
+          </div>
+        </div>
+
+        {/* Clean Progress Indicator */}
+        <div className="mt-8 w-64 space-y-2.5 text-center sm:w-72">
+          <p className="text-xs font-semibold tracking-[0.22em] text-[var(--rk-text-muted)]">
+            INITIALIZING AUDIO ENGINE...
+          </p>
+          <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--rk-border)]">
+            <div
+              className="h-full rounded-full bg-[var(--rk-accent)] transition-[width] duration-75"
+              style={{ width: `${progress}%` }}
+            />
+          </div>
+          <div className="font-mono text-[11px] tabular-nums text-[var(--rk-text-muted)]">
+            {progress}%
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

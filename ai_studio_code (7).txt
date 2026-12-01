@@ -1,0 +1,163 @@
+export type ThemeMode = 'dark' | 'light' | 'casual' | 'custom';
+
+export interface CustomThemeColors {
+  bg: string;
+  surface: string;
+  accent: string;
+  text: string;
+}
+
+export type LanguageOption =
+  | 'HINDI'
+  | 'PUNJABI'
+  | 'ENGLISH'
+  | 'TAMIL / TELUGU'
+  | 'HARYANVI / BHOJPURI'
+  | 'GARBA / GUJARATI';
+
+export type MoodOption =
+  | 'PARTY'
+  | 'DANCE'
+  | 'ROMANTIC'
+  | 'SAD'
+  | 'RETRO'
+  | 'SUFI'
+  | 'WORKOUT'
+  | 'OLD SONGS ARCHIVE'
+  | 'HINDI SAD SONGS';
+
+export type ScreenStage =
+  | 'WELCOME'
+  | 'STEP_1'
+  | 'STEP_2'
+  | 'STEP_3'
+  | 'STEP_4';
+
+export type PlaybackMode = 'MAIN LINE' | 'FULL TRACK';
+
+export interface LanguageItem {
+  id: LanguageOption;
+  countLabel: string;
+  subtitle: string;
+}
+
+export interface MoodItem {
+  id: MoodOption;
+  emoji: string;
+  countLabel: string;
+  subtitle: string;
+  featured?: boolean;
+  badgeText?: string;
+}
+
+export interface ArtistEntry {
+  name: string;
+  trackCountLabel: string;
+  languages: LanguageOption[];
+  moods: MoodOption[];
+}
+
+export interface StreamTrack {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  year: string;
+  language: string;
+  durationSec: number;
+  hookStartSec: number;
+  mainLineDurationSec: number;
+  streamUrl: string;
+  source: 'JIOSAAVN' | 'AUDIUS' | 'ITUNES';
+  waveformBars: number[];
+  audioQuality?: string;
+  artworkUrl?: string;
+}
+
+export interface LyricLine {
+  timeSec: number;
+  text: string;
+}
+
+export interface LyricsData {
+  trackId: string;
+  synced: LyricLine[];
+  plain: string[];
+  isSynced: boolean;
+  instrumental: boolean;
+  sourceLabel: string;
+  hookRefinement?: {
+    hookStartSec: number;
+    mainLineDurationSec: number;
+  };
+}
+
+export interface DailyMix {
+  id: string;
+  title: string;
+  eyebrow: string;
+  subtitle: string;
+  languages: LanguageOption[];
+  moods: MoodOption[];
+  artists: string[];
+  recommendedMode: PlaybackMode;
+  trackCountHint: string;
+}
+
+export type EqPreset =
+  | 'Flat'
+  | 'Bass Boost'
+  | 'Vocal Clarity'
+  | 'Acoustic'
+  | 'Custom';
+
+export type EqBands = [number, number, number, number];
+
+export type SleepTimerMinutes = 15 | 30 | 45 | 60;
+
+export interface CachedSession {
+  languages: LanguageOption[];
+  moods: MoodOption[];
+  artists: string[];
+  skipArtistsMode: boolean;
+  playbackMode: PlaybackMode;
+  currentIndex: number;
+  playlist: StreamTrack[];
+  updatedAt: string;
+}
+
+export interface RecentTrackEntry {
+  track: StreamTrack;
+  playedAt: string;
+}
+
+export interface OfflineSavedTrack {
+  track: StreamTrack;
+  savedAt: string;
+  sizeBytes: number;
+}
+
+export type TypographyPreset = 'studio' | 'modern' | 'editorial' | 'mono';
+export type TypographyScale = 'compact' | 'standard' | 'large';
+export type WaveformVisualizerStyle = 'bars' | 'mirror' | 'pulse';
+export type AdaptiveGlowIntensity = 'soft' | 'balanced' | 'radiant';
+export type AdaptiveGlowSpread = 'tight' | 'ambient' | 'halo';
+export type AmbientTransitionStyle = 'aurora' | 'horizon' | 'pulse';
+export type AmbientTransitionSpeed = 'brisk' | 'smooth' | 'cinematic';
+
+export interface DesignSettings {
+  modernBlurEnabled: boolean;
+  startButtonGlowEnabled: boolean;
+  fluidAnimationsEnabled: boolean;
+  dynamicAccentEnabled: boolean;
+  typographyPreset: TypographyPreset;
+  typographyScale: TypographyScale;
+  interactiveWaveformEnabled: boolean;
+  waveformStyle: WaveformVisualizerStyle;
+  adaptiveGlowEnabled: boolean;
+  adaptiveGlowIntensity: AdaptiveGlowIntensity;
+  adaptiveGlowSpread: AdaptiveGlowSpread;
+  ambientTransitionsEnabled: boolean;
+  ambientTransitionStyle: AmbientTransitionStyle;
+  ambientTransitionSpeed: AmbientTransitionSpeed;
+}

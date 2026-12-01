@@ -1,0 +1,2845 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  clearCachedSession,
+  clearRecentTracks,
+  DEFAULT_CUSTOM_THEME,
+  DEFAULT_DESIGN_SETTINGS,
+  loadAudioEnginePrefs,
+  loadCachedSession,
+  loadCustomEqBands,
+  loadCustomThemeColors,
+  loadDesignSettings,
+  loadEqPresetPreference,
+  loadOfflineSavedTracks,
+  loadRecentTracks,
+  recordRecentTrack,
+  removeOfflineTrack,
+  saveAudioEnginePrefs,
+  saveCachedSession,
+  saveCustomEqBands,
+  saveCustomThemeColors,
+  saveDesignSettings,
+  saveEqPresetPreference,
+  saveTrackOffline,
+} from './audio/cacheManager';
+import { resolveDynamicAlbumAccent } from './audio/albumAccent';
+import { fetchLyricsForTrack } from './audio/lyricsApi';
+import {
+  fetchCuratedRealTracksPage,
+  matchesSmartKeywords,
+  resolveFullLengthTrack,
+  searchRealTracksDirect,
+  SMART_KEYWORD_CHIPS,
+} from './audio/musicApi';
+import { realAudioPlayer } from './audio/realAudioPlayer';
+import { ClassicWaveformBar } from './components/ClassicWaveformBar';
+import { LaunchSplash } from './components/LaunchSplash';
+import { LiveLyricsPanel } from './components/LiveLyricsPanel';
+import { ThemeSettingsModal } from './components/ThemeSettingsModal';
+import {
+  ARTIST_DIRECTORY,
+  LANGUAGE_ITEMS,
+  MOOD_ITEMS,
+  SPECIAL_ARCHIVE_ITEMS,
+} from './data/catalog';
+import {
+  getPersonalizedDailyMixes,
+  recordSelectionAffinity,
+  recordTrackPlayAffinity,
+} from './data/dailyMixes';
+import {
+  CachedSession,
+  CustomThemeColors,
+  DailyMix,
+  DesignSettings,
+  EqBands,
+  EqPreset,
+  LanguageOption,
+  MoodOption,
+  OfflineSavedTrack,
+  PlaybackMode,
+  RecentTrackEntry,
+  ScreenStage,
+  SleepTimerMinutes,
+  StreamTrack,
+  ThemeMode,
+} from './types/dj';
+
+const EQ_PRESETS: { id: EqPreset; detail: string }[] = [
+  { id: 'Flat', detail: 'Uncolored studio reference curve' },
+  { id: 'Bass Boost', detail: 'Warm sub-bass punch (+7 dB @ 85 Hz)' },
+  { id: 'Vocal Clarity', detail: 'Focused presence & crisp lyrics' },
+  { id: 'Acoustic', detail: 'Natural warmth & airy upper shimmer' },
+  { id: 'Custom', detail: 'Customisable 4-band studio curve' },
+];
+
+const CUSTOM_EQ_BAND_META = [
+  { label: 'Bass', freq: '85 Hz' },
+  { label: 'Warmth', freq: '250 Hz' },
+  { label: 'Vocals', freq: '1.8 kHz' },
+  { label: 'Air', freq: '6.5 kHz' },
+] as const;
+
+const SLEEP_TIMER_OPTIONS: SleepTimerMinutes[] = [15, 30, 45, 60];
+
+const CUSTOM_CSS_VAR_KEYS = [
+  '--rk-bg',
+  '--rk-surface',
+  '--rk-surface-alt',
+  '--rk-border',
+  '--rk-border-strong',
+  '--rk-border-glow',
+  '--rk-border-gradient',
+  '--rk-text',
+  '--rk-text-muted',
+  '--rk-accent',
+  '--rk-accent-secondary',
+  '--rk-accent-text',
+  '--rk-wave-active',
+  '--rk-wave-hook',
+  '--rk-wave-idle',
+] as const;
+
+function parseHexRgb(hex: string): [number, number, number] {
+  const clean = hex.replace('#', '').trim();
+  const normalized =
+    clean.length === 3
+      ? clean
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : clean.padEnd(6, '0').slice(0, 6);
+  const num = parseInt(normalized, 16);
+  if (Number.isNaN(num)) return [24, 24, 32];
+  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
+}
+
+function getRelativeLuminance(hex: string): number {
+  const [r, g, b] = parseHexRgb(hex).map((v) => {
+    const s = v / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function shiftHexColor(hex: string, amount: number): string {
+  const [r, g, b] = parseHexRgb(hex);
+  const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
+  return `#${[clamp(r + amount), clamp(g + amount), clamp(b + amount)]
+    .map((v) => v.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
+
+function formatCountdown(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatDuration(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+function formatMegabytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return 'Offline';
+  const mb = bytes / (1024 * 1024);
+  return `${mb.toFixed(1)} MB`;
+}
+
+export function App() {
+  // Theme, Player Activation, Smart Gestures & Settings Modal (Player is OFF by default until activated in SETTINGS)
+  const [theme, setTheme] = useState<ThemeMode>('casual');
+  const [customThemeColors, setCustomThemeColors] = useState<CustomThemeColors>(() =>
+    loadCustomThemeColors()
+  );
+  const [designSettings, setDesignSettings] = useState<DesignSettings>(() =>
+    loadDesignSettings()
+  );
+  const [dynamicAccentHex, setDynamicAccentHex] = useState<string | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [playerActivated, setPlayerActivated] = useState(false);
+  const [smartGesturesEnabled, setSmartGesturesEnabled] = useState(false);
+  const [gestureFeedback, setGestureFeedback] = useState<string>('');
+  const gestureTimerRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  // Timed Transition & Wizard Navigation
+  const [isInitialLoading, setIsInitialLoading] = useState(true);
+  const [initialProgress, setInitialProgress] = useState(0);
+
+  const [transitionState, setTransitionState] = useState<{
+    active: boolean;
+    message: string;
+    progress: number;
+  }>({ active: false, message: '', progress: 0 });
+
+  const [stage, setStage] = useState<ScreenStage>('WELCOME');
+
+  // Step 1, 2, 3 Selections
+  const [selectedLanguages, setSelectedLanguages] = useState<LanguageOption[]>([]);
+  const [selectedMoods, setSelectedMoods] = useState<MoodOption[]>([]);
+  const [selectedArtists, setSelectedArtists] = useState<string[]>([]);
+  const [skipArtistsMode, setSkipArtistsMode] = useState<boolean>(false);
+  const [artistQuery, setArtistQuery] = useState<string>('');
+  const [validationNotice, setValidationNotice] = useState<string>('');
+
+  // Step 4 Player & Infinite Queue State
+  const [playlist, setPlaylist] = useState<StreamTrack[]>([]);
+  const [currentIndex, setCurrentIndex] = useState<number>(0);
+  const [playbackMode, setPlaybackMode] = useState<PlaybackMode>('MAIN LINE');
+  const [gaplessEnabled, setGaplessEnabled] = useState<boolean>(
+    () => loadAudioEnginePrefs().gaplessEnabled
+  );
+  const [normalizationEnabled, setNormalizationEnabled] = useState<boolean>(
+    () => loadAudioEnginePrefs().normalizationEnabled
+  );
+  const [hiResEnabled, setHiResEnabled] = useState<boolean>(
+    () => loadAudioEnginePrefs().hiResEnabled
+  );
+  const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isBuffering, setIsBuffering] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string>('');
+  const [currentTime, setCurrentTime] = useState<number>(0);
+  const [trackDuration, setTrackDuration] = useState<number>(0);
+  const [volume, setVolume] = useState<number>(0.85);
+
+  // Personalized Daily Mixes & Offline Song Saving / Cache Manager
+  const [dailyMixes, setDailyMixes] = useState<DailyMix[]>(() =>
+    getPersonalizedDailyMixes()
+  );
+  const [cachedSession, setCachedSession] = useState<CachedSession | null>(() =>
+    loadCachedSession()
+  );
+  const [recentTracks, setRecentTracks] = useState<RecentTrackEntry[]>(() =>
+    loadRecentTracks()
+  );
+  const [offlineTracks, setOfflineTracks] = useState<OfflineSavedTrack[]>([]);
+  const [savingOfflineIds, setSavingOfflineIds] = useState<string[]>([]);
+  const recordedPlayIdsRef = useRef<Set<string>>(new Set());
+
+  // Studio Equalizer (with Customisable Preset) & Sleep Timer
+  const [eqPreset, setEqPreset] = useState<EqPreset>(() =>
+    loadEqPresetPreference()
+  );
+  const [customEqBands, setCustomEqBands] = useState<EqBands>(() =>
+    loadCustomEqBands()
+  );
+  const [eqMenuOpen, setEqMenuOpen] = useState<boolean>(false);
+  const [sleepMinutes, setSleepMinutes] = useState<SleepTimerMinutes | null>(null);
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number>(0);
+  const [timerMenuOpen, setTimerMenuOpen] = useState<boolean>(false);
+  const sleepFadingRef = useRef<boolean>(false);
+
+  // Infinite Pagination & Queue Smart Search / View Tab
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [hasMoreTracks, setHasMoreTracks] = useState<boolean>(true);
+  const [isLoadingMore, setIsLoadingMore] = useState<boolean>(false);
+  const [totalAvailableCount, setTotalAvailableCount] = useState<number>(0);
+  const [queueSearch, setQueueSearch] = useState<string>('');
+  const [smartSearchStatus, setSmartSearchStatus] = useState<string>('');
+  const [isSearchingRemote, setIsSearchingRemote] = useState<boolean>(false);
+  const [queueViewTab, setQueueViewTab] = useState<'UP_NEXT' | 'RECENT' | 'OFFLINE'>('UP_NEXT');
+
+  const currentTrack = playlist[currentIndex] ?? null;
+  const playlistRef = useRef(playlist);
+  const currentIndexRef = useRef(currentIndex);
+  const playbackModeRef = useRef(playbackMode);
+  const playerActivatedRef = useRef(playerActivated);
+  const transitionTimerRef = useRef<number | null>(null);
+  const queueScrollRef = useRef<HTMLDivElement | null>(null);
+  const queueSentinelRef = useRef<HTMLDivElement | null>(null);
+
+  // Refs to prevent stale closures in pagination & infinite scroll
+  const isLoadingMoreRef = useRef(false);
+  const hasMoreTracksRef = useRef(true);
+  const currentPageRef = useRef(1);
+  const sessionIdRef = useRef(0);
+  const selectedLanguagesRef = useRef(selectedLanguages);
+  const selectedMoodsRef = useRef(selectedMoods);
+  const selectedArtistsRef = useRef(selectedArtists);
+  const skipArtistsModeRef = useRef(skipArtistsMode);
+
+  playlistRef.current = playlist;
+  currentIndexRef.current = currentIndex;
+  playbackModeRef.current = playbackMode;
+  playerActivatedRef.current = playerActivated;
+  selectedLanguagesRef.current = selectedLanguages;
+  selectedMoodsRef.current = selectedMoods;
+  selectedArtistsRef.current = selectedArtists;
+  skipArtistsModeRef.current = skipArtistsMode;
+
+  const isCasual = theme === 'casual';
+
+  // Persist & sync Design submenu attributes onto <html>
+  useEffect(() => {
+    saveDesignSettings(designSettings);
+    const root = document.documentElement;
+    root.setAttribute('data-blur', designSettings.modernBlurEnabled ? 'on' : 'off');
+    root.setAttribute('data-fluid', designSettings.fluidAnimationsEnabled ? 'on' : 'off');
+    root.setAttribute('data-typo', designSettings.typographyPreset);
+    root.setAttribute('data-typo-scale', designSettings.typographyScale);
+    root.setAttribute(
+      'data-adaptive-glow',
+      designSettings.adaptiveGlowEnabled ? 'on' : 'off'
+    );
+    root.setAttribute('data-glow-intensity', designSettings.adaptiveGlowIntensity);
+    root.setAttribute('data-glow-spread', designSettings.adaptiveGlowSpread);
+    root.setAttribute(
+      'data-ambient-transitions',
+      designSettings.ambientTransitionsEnabled ? 'on' : 'off'
+    );
+    root.setAttribute('data-ambient-style', designSettings.ambientTransitionStyle);
+    root.setAttribute('data-ambient-speed', designSettings.ambientTransitionSpeed);
+  }, [designSettings]);
+
+  // Sample album art colour when Dynamic Accent Matching or Adaptive Glow Containers is enabled
+  useEffect(() => {
+    if (
+      (!designSettings.dynamicAccentEnabled &&
+        !designSettings.adaptiveGlowEnabled) ||
+      !currentTrack
+    ) {
+      setDynamicAccentHex(null);
+      return;
+    }
+
+    let cancelled = false;
+    void resolveDynamicAlbumAccent(currentTrack, theme).then((hex) => {
+      if (!cancelled) {
+        setDynamicAccentHex(hex);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    designSettings.dynamicAccentEnabled,
+    designSettings.adaptiveGlowEnabled,
+    currentTrack,
+    theme,
+  ]);
+
+  // Apply theme, live Minimalist Theme Builder, Adaptive Glow & Dynamic Accent Matching variables to <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-theme', theme);
+
+    for (const prop of CUSTOM_CSS_VAR_KEYS) {
+      root.style.removeProperty(prop);
+    }
+
+    if (theme === 'custom') {
+      const surfaceAlt =
+        getRelativeLuminance(customThemeColors.surface) > 0.45
+          ? shiftHexColor(customThemeColors.surface, -14)
+          : shiftHexColor(customThemeColors.surface, 14);
+      const accentText =
+        getRelativeLuminance(customThemeColors.accent) > 0.42
+          ? '#111622'
+          : '#fafafa';
+      const [tr, tg, tb] = parseHexRgb(customThemeColors.text);
+      const [ar, ag, ab] = parseHexRgb(customThemeColors.accent);
+
+      root.style.setProperty('--rk-bg', customThemeColors.bg);
+      root.style.setProperty('--rk-surface', customThemeColors.surface);
+      root.style.setProperty('--rk-surface-alt', surfaceAlt);
+      root.style.setProperty('--rk-accent', customThemeColors.accent);
+      root.style.setProperty('--rk-accent-secondary', customThemeColors.text);
+      root.style.setProperty('--rk-accent-text', accentText);
+      root.style.setProperty('--rk-text', customThemeColors.text);
+      root.style.setProperty('--rk-text-muted', `rgba(${tr}, ${tg}, ${tb}, 0.68)`);
+      root.style.setProperty('--rk-border', `rgba(${tr}, ${tg}, ${tb}, 0.14)`);
+      root.style.setProperty('--rk-border-strong', `rgba(${ar}, ${ag}, ${ab}, 0.42)`);
+      root.style.setProperty('--rk-border-glow', `rgba(${ar}, ${ag}, ${ab}, 0.22)`);
+      root.style.setProperty(
+        '--rk-border-gradient',
+        `linear-gradient(135deg, rgba(${ar}, ${ag}, ${ab}, 0.5), rgba(${tr}, ${tg}, ${tb}, 0.12) 52%, rgba(${ar}, ${ag}, ${ab}, 0.34))`
+      );
+      root.style.setProperty('--rk-wave-active', customThemeColors.accent);
+      root.style.setProperty('--rk-wave-hook', `rgba(${tr}, ${tg}, ${tb}, 0.42)`);
+      root.style.setProperty('--rk-wave-idle', `rgba(${tr}, ${tg}, ${tb}, 0.14)`);
+    }
+
+    if (designSettings.dynamicAccentEnabled && dynamicAccentHex) {
+      const [dr, dg, db] = parseHexRgb(dynamicAccentHex);
+      const dynamicAccentText =
+        getRelativeLuminance(dynamicAccentHex) > 0.42 ? '#111622' : '#fafafa';
+      root.style.setProperty('--rk-accent', dynamicAccentHex);
+      root.style.setProperty('--rk-accent-text', dynamicAccentText);
+      root.style.setProperty('--rk-border-strong', `rgba(${dr}, ${dg}, ${db}, 0.48)`);
+      root.style.setProperty('--rk-border-glow', `rgba(${dr}, ${dg}, ${db}, 0.28)`);
+      root.style.setProperty(
+        '--rk-border-gradient',
+        `linear-gradient(135deg, rgba(${dr}, ${dg}, ${db}, 0.6), rgba(${dr}, ${dg}, ${db}, 0.14) 52%, rgba(${dr}, ${dg}, ${db}, 0.38))`
+      );
+      root.style.setProperty('--rk-wave-active', dynamicAccentHex);
+    }
+
+    const glowSourceHex =
+      dynamicAccentHex ??
+      (theme === 'custom'
+        ? customThemeColors.accent
+        : theme === 'casual'
+          ? '#c2593f'
+          : theme === 'light'
+            ? '#475569'
+            : '#a1a1aa');
+    const [gr, gg, gb] = parseHexRgb(glowSourceHex);
+    root.style.setProperty('--rk-adaptive-glow-rgb', `${gr}, ${gg}, ${gb}`);
+  }, [
+    theme,
+    customThemeColors,
+    designSettings.dynamicAccentEnabled,
+    designSettings.adaptiveGlowEnabled,
+    dynamicAccentHex,
+  ]);
+
+  // Initial 2.4-second music launch splash transition
+  useEffect(() => {
+    const start = performance.now();
+    const duration = 2400;
+    let rafId = 0;
+
+    const tick = (now: number) => {
+      const elapsed = now - start;
+      const pct = Math.min(100, Math.round((elapsed / duration) * 100));
+      setInitialProgress(pct);
+      if (elapsed < duration) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        setIsInitialLoading(false);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  // Smooth 2.2s transition between wizard steps
+  const runTimedTransition = useCallback(
+    (message: string, targetStage: ScreenStage, asyncWork?: () => Promise<void>) => {
+      if (transitionTimerRef.current !== null) {
+        cancelAnimationFrame(transitionTimerRef.current);
+      }
+      setTransitionState({ active: true, message, progress: 0 });
+
+      const duration = 2200;
+      const start = performance.now();
+      let workDone = !asyncWork;
+      if (asyncWork) {
+        asyncWork().finally(() => {
+          workDone = true;
+        });
+      }
+
+      const stepFrame = (now: number) => {
+        const elapsed = now - start;
+        const pct = Math.min(100, Math.round((elapsed / duration) * 100));
+        setTransitionState({
+          active: true,
+          message,
+          progress: workDone ? pct : Math.min(94, pct),
+        });
+
+        if (elapsed < duration || !workDone) {
+          transitionTimerRef.current = requestAnimationFrame(stepFrame);
+        } else {
+          setTransitionState({ active: false, message: '', progress: 100 });
+          setStage(targetStage);
+        }
+      };
+
+      transitionTimerRef.current = requestAnimationFrame(stepFrame);
+    },
+    []
+  );
+
+  // Cue a track strictly in PAUSED state (no auto-play!)
+  const cueTrackPausedAtIndex = useCallback(
+    (idx: number, listOverride?: StreamTrack[], modeOverride?: PlaybackMode) => {
+      const list = listOverride ?? playlistRef.current;
+      if (list.length === 0) return;
+      const safeIdx = ((idx % list.length) + list.length) % list.length;
+      const target = list[safeIdx];
+      const upcoming = list[(safeIdx + 1) % list.length] ?? null;
+      const mode = modeOverride ?? playbackModeRef.current;
+
+      setLoadError('');
+      setCurrentIndex(safeIdx);
+      setIsPlaying(false);
+      setCurrentTime(mode === 'MAIN LINE' ? target.hookStartSec : 0);
+      setTrackDuration(target.durationSec);
+      realAudioPlayer.cueTrackPaused(target, mode, upcoming);
+    },
+    []
+  );
+
+  // Background pagination to keep music library dynamically populated past 99+ tracks
+  const loadMoreTracks = useCallback(async () => {
+    if (isLoadingMoreRef.current || !hasMoreTracksRef.current) return;
+    isLoadingMoreRef.current = true;
+    setIsLoadingMore(true);
+
+    const requestSessionId = sessionIdRef.current;
+
+    const normalizeTitle = (title: string) =>
+      title
+        .toLowerCase()
+        .replace(/\(.*?\)|\[.*?\]/g, '')
+        .replace(/[^a-z0-9\s]/g, '')
+        .trim();
+
+    try {
+      const existingIds = new Set(playlistRef.current.map((t) => t.id));
+      const existingTitles = new Set(
+        playlistRef.current.map((t) => normalizeTitle(t.title)).filter(Boolean)
+      );
+
+      let pageToFetch = currentPageRef.current;
+      let accumulated: StreamTrack[] = [];
+      let moreAvailable: boolean = hasMoreTracksRef.current;
+      let latestTotal = 0;
+
+      // Scan up to 4 consecutive pages if deduplication leaves a page empty
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (!moreAvailable || sessionIdRef.current !== requestSessionId) break;
+        pageToFetch += 1;
+
+        const res = await fetchCuratedRealTracksPage(
+          {
+            languages: selectedLanguagesRef.current,
+            moods: selectedMoodsRef.current,
+            artists: skipArtistsModeRef.current ? [] : selectedArtistsRef.current,
+          },
+          pageToFetch,
+          existingIds,
+          existingTitles
+        );
+
+        if (sessionIdRef.current !== requestSessionId) return;
+
+        latestTotal = Math.max(latestTotal, res.totalAvailable);
+        moreAvailable = res.hasMore;
+
+        for (const t of res.tracks) {
+          const norm = normalizeTitle(t.title);
+          if (!existingIds.has(t.id) && (!norm || !existingTitles.has(norm))) {
+            existingIds.add(t.id);
+            if (norm) existingTitles.add(norm);
+            accumulated.push(t);
+          }
+        }
+
+        if (accumulated.length > 0 || !moreAvailable) {
+          break;
+        }
+      }
+
+      if (sessionIdRef.current !== requestSessionId) return;
+
+      currentPageRef.current = pageToFetch;
+      setCurrentPage(pageToFetch);
+
+      hasMoreTracksRef.current = moreAvailable;
+      setHasMoreTracks(moreAvailable);
+
+      if (latestTotal > 0) {
+        setTotalAvailableCount((prev) => Math.max(prev, latestTotal));
+      }
+
+      if (accumulated.length > 0) {
+        setPlaylist((prev) => {
+          const prevIds = new Set(prev.map((t) => t.id));
+          const uniqueAdditions = accumulated.filter((t) => !prevIds.has(t.id));
+          return uniqueAdditions.length > 0 ? [...prev, ...uniqueAdditions] : prev;
+        });
+      }
+    } finally {
+      if (sessionIdRef.current === requestSessionId) {
+        isLoadingMoreRef.current = false;
+        setIsLoadingMore(false);
+      }
+    }
+  }, []);
+
+  // Explicit NEXT TRACK button -> automatically continues playing the next song without pausing
+  const handleManualNextTrack = useCallback(() => {
+    const list = playlistRef.current;
+    if (list.length === 0) return;
+    const nextIdx = (currentIndexRef.current + 1) % list.length;
+    const target = list[nextIdx];
+    const upcoming = list[(nextIdx + 1) % list.length] ?? null;
+    const mode = playbackModeRef.current;
+
+    currentIndexRef.current = nextIdx;
+    setLoadError('');
+    setCurrentIndex(nextIdx);
+    setCurrentTime(mode === 'MAIN LINE' ? target.hookStartSec : 0);
+    setTrackDuration(target.durationSec);
+    realAudioPlayer.advancePlayingTrack(target, mode, upcoming);
+
+    if (list.length - nextIdx <= 12 && hasMoreTracksRef.current && !isLoadingMoreRef.current) {
+      void loadMoreTracks();
+    }
+  }, [loadMoreTracks]);
+
+  // Explicit PREV button -> STRICTLY loads previous track in PAUSED state
+  const handleManualPrevTrack = useCallback(() => {
+    const list = playlistRef.current;
+    if (list.length === 0) return;
+    const prevIdx = (currentIndexRef.current - 1 + list.length) % list.length;
+    cueTrackPausedAtIndex(prevIdx);
+  }, [cueTrackPausedAtIndex]);
+
+  // Natural EOF continuation when FULL TRACK finishes while already playing
+  const handleNaturalTrackEnd = useCallback(() => {
+    const list = playlistRef.current;
+    if (list.length === 0) return;
+    const nextIdx = (currentIndexRef.current + 1) % list.length;
+    const target = list[nextIdx];
+    const upcoming = list[(nextIdx + 1) % list.length] ?? null;
+
+    currentIndexRef.current = nextIdx;
+    setLoadError('');
+    setCurrentIndex(nextIdx);
+    setCurrentTime(playbackModeRef.current === 'MAIN LINE' ? target.hookStartSec : 0);
+    setTrackDuration(target.durationSec);
+    realAudioPlayer.advancePlayingTrack(target, playbackModeRef.current, upcoming);
+
+    if (list.length - nextIdx <= 12 && hasMoreTracksRef.current && !isLoadingMoreRef.current) {
+      void loadMoreTracks();
+    }
+  }, [loadMoreTracks]);
+
+  // Bind audio engine callbacks
+  useEffect(() => {
+    realAudioPlayer.setCallbacks({
+      onTimeUpdate: (state) => {
+        setCurrentTime(state.currentTime);
+        if (state.duration > 0) setTrackDuration(state.duration);
+        setIsBuffering(state.isBuffering);
+      },
+      onTrackEnd: () => {
+        handleNaturalTrackEnd();
+      },
+      onPlayStateChange: (playing) => {
+        setIsPlaying(playing);
+      },
+      onError: (msg) => {
+        setIsBuffering(false);
+        setLoadError(msg);
+      },
+    });
+  }, [handleNaturalTrackEnd]);
+
+  // Refine MAIN LINE hook window automatically from LRCLIB primary vocal chorus coordinates
+  const handleVocalHookResolved = useCallback(
+    (trackId: string, hookStartSec: number, mainLineDurationSec: number) => {
+      setPlaylist((prev) => {
+        let changed = false;
+        const next = prev.map((t) => {
+          if (
+            t.id === trackId &&
+            (t.hookStartSec !== hookStartSec ||
+              t.mainLineDurationSec !== mainLineDurationSec)
+          ) {
+            changed = true;
+            return { ...t, hookStartSec, mainLineDurationSec };
+          }
+          return t;
+        });
+        return changed ? next : prev;
+      });
+
+      const snapped = realAudioPlayer.refineMainLineWindow(
+        trackId,
+        hookStartSec,
+        mainLineDurationSec
+      );
+      if (snapped && playbackModeRef.current === 'MAIN LINE') {
+        setCurrentTime(hookStartSec);
+      }
+    },
+    []
+  );
+
+  // Preload next track audio + silently refine upcoming vocal hook timing before NEXT TRACK fires
+  useEffect(() => {
+    if (playlist.length > 1) {
+      const next = playlist[(currentIndex + 1) % playlist.length];
+      realAudioPlayer.preloadNext(next);
+      void fetchLyricsForTrack(next).then((res) => {
+        if (res.hookRefinement) {
+          handleVocalHookResolved(
+            next.id,
+            res.hookRefinement.hookStartSec,
+            res.hookRefinement.mainLineDurationSec
+          );
+        }
+      });
+    }
+  }, [playlist, currentIndex, handleVocalHookResolved]);
+
+  // Sync saved EQ preset, Custom EQ bands, and Hi-Res Audio Support to audio engine
+  useEffect(() => {
+    realAudioPlayer.setEqPreset(eqPreset);
+    saveEqPresetPreference(eqPreset);
+  }, [eqPreset]);
+
+  useEffect(() => {
+    realAudioPlayer.setCustomEqBands(customEqBands);
+    saveCustomEqBands(customEqBands);
+  }, [customEqBands]);
+
+  useEffect(() => {
+    realAudioPlayer.setGaplessEnabled(gaplessEnabled);
+    realAudioPlayer.setNormalizationEnabled(normalizationEnabled);
+    realAudioPlayer.setHiResEnabled(hiResEnabled);
+    saveAudioEnginePrefs({
+      gaplessEnabled,
+      normalizationEnabled,
+      hiResEnabled,
+    });
+  }, [gaplessEnabled, normalizationEnabled, hiResEnabled]);
+
+  // Hydrate offline saved songs from IndexedDB
+  useEffect(() => {
+    let active = true;
+    void loadOfflineSavedTracks().then((saved) => {
+      if (active) setOfflineTracks(saved);
+    });
+    return () => {
+      active = false;
+      if (gestureTimerRef.current !== null) {
+        window.clearTimeout(gestureTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Sleep Timer countdown + graceful 8-second fade-out before halting
+  useEffect(() => {
+    if (sleepMinutes === null) {
+      sleepFadingRef.current = false;
+      return;
+    }
+
+    const id = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        const next = Math.max(0, prev - 1);
+        if (next <= 8 && next > 0 && !sleepFadingRef.current) {
+          sleepFadingRef.current = true;
+          realAudioPlayer.fadeOutAndStop(next * 1000, () => {
+            sleepFadingRef.current = false;
+            setSleepMinutes(null);
+            setSleepRemainingSec(0);
+          });
+        } else if (next === 0 && !sleepFadingRef.current) {
+          realAudioPlayer.stopAll();
+          setSleepMinutes(null);
+        }
+        return next;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(id);
+  }, [sleepMinutes]);
+
+  // Offline Cache Manager: persist active queue & cursor automatically in localStorage
+  useEffect(() => {
+    if (stage === 'STEP_4' && playlist.length > 0) {
+      saveCachedSession({
+        languages: selectedLanguages,
+        moods: selectedMoods,
+        artists: skipArtistsMode ? [] : selectedArtists,
+        skipArtistsMode,
+        playbackMode,
+        currentIndex,
+        playlist,
+        updatedAt: new Date().toISOString(),
+      });
+      setCachedSession(loadCachedSession());
+    }
+  }, [
+    stage,
+    playlist,
+    currentIndex,
+    selectedLanguages,
+    selectedMoods,
+    selectedArtists,
+    skipArtistsMode,
+    playbackMode,
+  ]);
+
+  // Track listening taste profile & offline recently-played list when user actively plays a song
+  useEffect(() => {
+    if (isPlaying && currentTrack) {
+      setRecentTracks(recordRecentTrack(currentTrack));
+      if (!recordedPlayIdsRef.current.has(currentTrack.id)) {
+        recordedPlayIdsRef.current.add(currentTrack.id);
+        recordTrackPlayAffinity(currentTrack);
+      }
+    }
+  }, [isPlaying, currentTrack]);
+
+  // Global reset when tapping RK07 logo at top-left
+  const handleResetToWelcome = () => {
+    if (transitionTimerRef.current !== null) {
+      cancelAnimationFrame(transitionTimerRef.current);
+    }
+    sessionIdRef.current += 1;
+    isLoadingMoreRef.current = false;
+    hasMoreTracksRef.current = true;
+    currentPageRef.current = 1;
+    setIsLoadingMore(false);
+    setHasMoreTracks(true);
+    setCurrentPage(1);
+    setEqMenuOpen(false);
+    setTimerMenuOpen(false);
+    setSleepMinutes(null);
+    setSleepRemainingSec(0);
+    realAudioPlayer.stopAll();
+    setTransitionState({ active: false, message: '', progress: 0 });
+    setSelectedLanguages([]);
+    setSelectedMoods([]);
+    setSelectedArtists([]);
+    setSkipArtistsMode(false);
+    setArtistQuery('');
+    setValidationNotice('');
+    setPlaylist([]);
+    setCurrentIndex(0);
+    setIsPlaying(false);
+    setQueueSearch('');
+    setQueueViewTab('UP_NEXT');
+    setLoadError('');
+    setDailyMixes(getPersonalizedDailyMixes());
+    setCachedSession(loadCachedSession());
+    setRecentTracks(loadRecentTracks());
+    setPlayerActivated(false);
+    playerActivatedRef.current = false;
+    setStage('WELCOME');
+  };
+
+  // Back navigation across steps
+  const handleBack = () => {
+    setValidationNotice('');
+    if (stage === 'STEP_4') {
+      sessionIdRef.current += 1;
+      isLoadingMoreRef.current = false;
+      setIsLoadingMore(false);
+      realAudioPlayer.stopAll();
+      setIsPlaying(false);
+      setStage('STEP_3');
+    } else if (stage === 'STEP_3') {
+      setStage('STEP_2');
+    } else if (stage === 'STEP_2') {
+      setStage('STEP_1');
+    } else if (stage === 'STEP_1') {
+      setStage('WELCOME');
+    }
+  };
+
+  // Toggle selection handlers
+  const toggleLanguage = (lang: LanguageOption) => {
+    setValidationNotice('');
+    setSelectedLanguages((prev) =>
+      prev.includes(lang) ? prev.filter((item) => item !== lang) : [...prev, lang]
+    );
+  };
+
+  const toggleMood = (mood: MoodOption) => {
+    setValidationNotice('');
+    setSelectedMoods((prev) =>
+      prev.includes(mood) ? prev.filter((item) => item !== mood) : [...prev, mood]
+    );
+  };
+
+  const toggleArtist = (name: string) => {
+    setValidationNotice('');
+    setSkipArtistsMode(false);
+    setSelectedArtists((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
+    );
+  };
+
+  const handleSelectAllOrSkipArtists = () => {
+    setValidationNotice('');
+    setSelectedArtists([]);
+    setSkipArtistsMode((prev) => !prev);
+  };
+
+  // Step progression handlers with 2.2s transitions
+  const handleWelcomeStart = () => {
+    runTimedTransition('Loading Language Catalog...', 'STEP_1');
+  };
+
+  const handleStep1Next = () => {
+    if (selectedLanguages.length === 0) {
+      setValidationNotice('Please select at least one language to continue.');
+      return;
+    }
+    setValidationNotice('');
+    runTimedTransition('Preparing Mood & Archive Suites...', 'STEP_2');
+  };
+
+  const handleStep2Next = () => {
+    if (selectedMoods.length === 0) {
+      setValidationNotice('Please select at least one mood or archive to continue.');
+      return;
+    }
+    setValidationNotice('');
+    runTimedTransition('Building Artist Directory...', 'STEP_3');
+  };
+
+  const handleStep3Next = () => {
+    setValidationNotice('');
+    setLoadError('');
+    sessionIdRef.current += 1;
+    const requestSessionId = sessionIdRef.current;
+
+    const activeArtists = skipArtistsMode ? [] : selectedArtists;
+    recordSelectionAffinity(selectedLanguages, selectedMoods, activeArtists);
+
+    currentPageRef.current = 1;
+    hasMoreTracksRef.current = true;
+    isLoadingMoreRef.current = false;
+    setCurrentPage(1);
+    setHasMoreTracks(true);
+    setIsLoadingMore(false);
+    setQueueSearch('');
+
+    setPlayerActivated(true);
+    playerActivatedRef.current = true;
+
+    runTimedTransition(
+      'Curating High-Quality Audio Library...',
+      'STEP_4',
+      async () => {
+        const res = await fetchCuratedRealTracksPage(
+          {
+            languages: selectedLanguages,
+            moods: selectedMoods,
+            artists: activeArtists,
+          },
+          1
+        );
+
+        if (sessionIdRef.current !== requestSessionId) return;
+
+        setTotalAvailableCount(res.totalAvailable);
+        hasMoreTracksRef.current = res.hasMore;
+        setHasMoreTracks(res.hasMore);
+
+        if (res.tracks.length > 0) {
+          setPlaylist(res.tracks);
+          // STRICT PAUSED ON LOAD: cue track 1 without auto-playing!
+          cueTrackPausedAtIndex(0, res.tracks, playbackMode);
+        } else {
+          setPlaylist([]);
+          setLoadError(
+            'No matching streams were returned. Use Search Queue below to find any song.'
+          );
+        }
+      }
+    );
+  };
+
+  // Curate Personalized Daily Mix strictly PAUSED; closes Settings & stays on Standby unless player activated in SETTINGS
+  const handleLaunchDailyMix = (mix: DailyMix) => {
+    setSettingsOpen(false);
+    setValidationNotice('');
+    setLoadError('');
+    sessionIdRef.current += 1;
+    const requestSessionId = sessionIdRef.current;
+
+    setSelectedLanguages(mix.languages);
+    setSelectedMoods(mix.moods);
+    setSelectedArtists(mix.artists);
+    setSkipArtistsMode(mix.artists.length === 0);
+
+    selectedLanguagesRef.current = mix.languages;
+    selectedMoodsRef.current = mix.moods;
+    selectedArtistsRef.current = mix.artists;
+    skipArtistsModeRef.current = mix.artists.length === 0;
+
+    setPlaybackMode(mix.recommendedMode);
+    playbackModeRef.current = mix.recommendedMode;
+    realAudioPlayer.setPlaybackMode(mix.recommendedMode);
+
+    recordSelectionAffinity(mix.languages, mix.moods, mix.artists);
+
+    currentPageRef.current = 1;
+    hasMoreTracksRef.current = true;
+    isLoadingMoreRef.current = false;
+    setCurrentPage(1);
+    setHasMoreTracks(true);
+    setIsLoadingMore(false);
+    setQueueSearch('');
+
+    setPlayerActivated(true);
+    playerActivatedRef.current = true;
+
+    runTimedTransition(
+      `Curating ${mix.title}...`,
+      'STEP_4',
+      async () => {
+        const res = await fetchCuratedRealTracksPage(
+          {
+            languages: mix.languages,
+            moods: mix.moods,
+            artists: mix.artists,
+          },
+          1
+        );
+
+        if (sessionIdRef.current !== requestSessionId) return;
+
+        setTotalAvailableCount(res.totalAvailable);
+        hasMoreTracksRef.current = res.hasMore;
+        setHasMoreTracks(res.hasMore);
+
+        if (res.tracks.length > 0) {
+          setPlaylist(res.tracks);
+          cueTrackPausedAtIndex(0, res.tracks, mix.recommendedMode);
+        } else {
+          setPlaylist([]);
+          setLoadError(
+            'No matching streams were returned. Use Search Queue below to find any song.'
+          );
+        }
+      }
+    );
+  };
+
+  // Resume Cached Session instantaneously from localStorage without network re-fetching
+  const handleResumeCachedSession = () => {
+    const saved = loadCachedSession();
+    if (!saved || saved.playlist.length === 0) return;
+
+    setSettingsOpen(false);
+    sessionIdRef.current += 1;
+    setValidationNotice('');
+    setLoadError('');
+    setSelectedLanguages(saved.languages);
+    setSelectedMoods(saved.moods);
+    setSelectedArtists(saved.artists);
+    setSkipArtistsMode(saved.skipArtistsMode);
+
+    selectedLanguagesRef.current = saved.languages;
+    selectedMoodsRef.current = saved.moods;
+    selectedArtistsRef.current = saved.artists;
+    skipArtistsModeRef.current = saved.skipArtistsMode;
+
+    setPlaybackMode(saved.playbackMode);
+    playbackModeRef.current = saved.playbackMode;
+    realAudioPlayer.setPlaybackMode(saved.playbackMode);
+
+    currentPageRef.current = 1;
+    hasMoreTracksRef.current = true;
+    isLoadingMoreRef.current = false;
+    setCurrentPage(1);
+    setHasMoreTracks(true);
+    setIsLoadingMore(false);
+    setQueueSearch('');
+    setQueueViewTab('UP_NEXT');
+
+    setPlaylist(saved.playlist);
+    setTotalAvailableCount(saved.playlist.length);
+    setPlayerActivated(true);
+    playerActivatedRef.current = true;
+    setStage('STEP_4');
+    // STRICT PAUSED ON LOAD: cue cached track without auto-playing
+    cueTrackPausedAtIndex(saved.currentIndex, saved.playlist, saved.playbackMode);
+
+    // Upgrade active legacy 30s iTunes preview track silently if cached from an earlier session
+    const activeSaved = saved.playlist[saved.currentIndex];
+    if (
+      activeSaved &&
+      (activeSaved.durationSec < 60 ||
+        activeSaved.streamUrl.includes('itunes.apple.com'))
+    ) {
+      const targetSession = sessionIdRef.current;
+      void resolveFullLengthTrack(activeSaved).then((fullTrack) => {
+        if (!fullTrack || sessionIdRef.current !== targetSession) return;
+        setPlaylist((prev) => {
+          const updated = prev.map((item) =>
+            item.id === activeSaved.id ? fullTrack : item
+          );
+          if (currentIndexRef.current === saved.currentIndex) {
+            cueTrackPausedAtIndex(
+              saved.currentIndex,
+              updated,
+              playbackModeRef.current
+            );
+          }
+          return updated;
+        });
+      });
+    }
+  };
+
+  const handleClearOfflineCache = () => {
+    clearCachedSession();
+    clearRecentTracks();
+    setCachedSession(null);
+    setRecentTracks([]);
+  };
+
+  // Activation toggle inside SETTINGS to launch or close the Music Player Interface
+  const handleTogglePlayerActivation = (next: boolean) => {
+    setPlayerActivated(next);
+    playerActivatedRef.current = next;
+    setSettingsOpen(false);
+
+    if (!next) {
+      realAudioPlayer.stopAll();
+      setIsPlaying(false);
+      if (stage === 'STEP_4') {
+        setStage(playlistRef.current.length > 0 ? 'STEP_3' : 'WELCOME');
+      }
+      return;
+    }
+
+    if (playlistRef.current.length > 0) {
+      setStage('STEP_4');
+      cueTrackPausedAtIndex(
+        currentIndexRef.current,
+        playlistRef.current,
+        playbackModeRef.current
+      );
+      return;
+    }
+
+    // Launched directly from SETTINGS before completing Step 3: curate seamlessly in PAUSED state
+    const activeLanguages: LanguageOption[] =
+      selectedLanguagesRef.current.length > 0
+        ? selectedLanguagesRef.current
+        : ['HINDI'];
+    const activeMoods: MoodOption[] =
+      selectedMoodsRef.current.length > 0 ? selectedMoodsRef.current : ['PARTY'];
+    const activeArtists = skipArtistsModeRef.current
+      ? []
+      : selectedArtistsRef.current;
+
+    if (selectedLanguagesRef.current.length === 0) {
+      setSelectedLanguages(activeLanguages);
+      selectedLanguagesRef.current = activeLanguages;
+    }
+    if (selectedMoodsRef.current.length === 0) {
+      setSelectedMoods(activeMoods);
+      selectedMoodsRef.current = activeMoods;
+    }
+
+    sessionIdRef.current += 1;
+    const requestSessionId = sessionIdRef.current;
+    currentPageRef.current = 1;
+    hasMoreTracksRef.current = true;
+    isLoadingMoreRef.current = false;
+    setCurrentPage(1);
+    setHasMoreTracks(true);
+    setIsLoadingMore(false);
+    setLoadError('');
+    setQueueSearch('');
+
+    runTimedTransition(
+      'Launching RK07 Audio Player...',
+      'STEP_4',
+      async () => {
+        const res = await fetchCuratedRealTracksPage(
+          {
+            languages: activeLanguages,
+            moods: activeMoods,
+            artists: activeArtists,
+          },
+          1
+        );
+
+        if (sessionIdRef.current !== requestSessionId) return;
+
+        setTotalAvailableCount(res.totalAvailable);
+        hasMoreTracksRef.current = res.hasMore;
+        setHasMoreTracks(res.hasMore);
+
+        if (res.tracks.length > 0) {
+          setPlaylist(res.tracks);
+          cueTrackPausedAtIndex(0, res.tracks, playbackModeRef.current);
+        } else {
+          setPlaylist([]);
+          setLoadError(
+            'No matching streams were returned. Use Search Queue below to find any song.'
+          );
+        }
+      }
+    );
+  };
+
+  const handleSelectSleepTimer = (minutes: SleepTimerMinutes | null) => {
+    sleepFadingRef.current = false;
+    setSleepMinutes(minutes);
+    setSleepRemainingSec(minutes ? minutes * 60 : 0);
+    setTimerMenuOpen(false);
+  };
+
+  const handleLoadRecentTrack = (track: StreamTrack) => {
+    const existingIdx = playlist.findIndex((t) => t.id === track.id);
+    if (existingIdx >= 0) {
+      cueTrackPausedAtIndex(existingIdx);
+      return;
+    }
+    const merged = [track, ...playlist];
+    setPlaylist(merged);
+    cueTrackPausedAtIndex(0, merged, playbackMode);
+
+    if (track.durationSec < 60 || track.streamUrl.includes('itunes.apple.com')) {
+      const targetSession = sessionIdRef.current;
+      void resolveFullLengthTrack(track).then((fullTrack) => {
+        if (!fullTrack || sessionIdRef.current !== targetSession) return;
+        setPlaylist((prev) => {
+          const updated = prev.map((item) =>
+            item.id === track.id ? fullTrack : item
+          );
+          if (currentIndexRef.current === 0 && prev[0]?.id === track.id) {
+            cueTrackPausedAtIndex(0, updated, playbackModeRef.current);
+          }
+          return updated;
+        });
+      });
+    }
+  };
+
+  // Artist directory filtering prioritized by language & mood
+  const visibleArtists = useMemo(() => {
+    const q = artistQuery.trim().toLowerCase();
+    const sorted = [...ARTIST_DIRECTORY].sort((a, b) => {
+      const aLang = a.languages.some((l) => selectedLanguages.includes(l)) ? 2 : 0;
+      const bLang = b.languages.some((l) => selectedLanguages.includes(l)) ? 2 : 0;
+      const aMood = a.moods.some((m) => selectedMoods.includes(m)) ? 1 : 0;
+      const bMood = b.moods.some((m) => selectedMoods.includes(m)) ? 1 : 0;
+      return bLang + bMood - (aLang + aMood);
+    });
+
+    return q
+      ? sorted.filter((a) => a.name.toLowerCase().includes(q))
+      : sorted;
+  }, [artistQuery, selectedLanguages, selectedMoods]);
+
+  // Queue smart keyword filtering + independent scroll bottom auto-load
+  const filteredQueueItems = useMemo(() => {
+    const items: { track: StreamTrack; actualIndex: number }[] = [];
+    for (let i = 0; i < playlist.length; i++) {
+      if (i === currentIndex) continue;
+      const t = playlist[i];
+      if (matchesSmartKeywords(t, queueSearch)) {
+        items.push({ track: t, actualIndex: i });
+      }
+    }
+    return items;
+  }, [playlist, currentIndex, queueSearch]);
+
+  // Auto-populate UP NEXT queue to 100+ tracks once entering STEP_4
+  useEffect(() => {
+    if (
+      stage === 'STEP_4' &&
+      !transitionState.active &&
+      playlist.length > 0 &&
+      playlist.length < 105 &&
+      hasMoreTracks &&
+      !isLoadingMore
+    ) {
+      void loadMoreTracks();
+    }
+  }, [
+    stage,
+    transitionState.active,
+    playlist.length,
+    hasMoreTracks,
+    isLoadingMore,
+    loadMoreTracks,
+  ]);
+
+  // IntersectionObserver infinite scroll inside UP NEXT container
+  useEffect(() => {
+    if (
+      stage !== 'STEP_4' ||
+      transitionState.active ||
+      queueViewTab !== 'UP_NEXT' ||
+      queueSearch.trim()
+    ) {
+      return;
+    }
+    const root = queueScrollRef.current;
+    const sentinel = queueSentinelRef.current;
+    if (!root || !sentinel) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          void loadMoreTracks();
+        }
+      },
+      {
+        root,
+        rootMargin: '260px 0px',
+        threshold: 0,
+      }
+    );
+
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [
+    stage,
+    transitionState.active,
+    queueViewTab,
+    queueSearch,
+    loadMoreTracks,
+    playlist.length,
+    hasMoreTracks,
+  ]);
+
+  // Post-load check: if scroll container is still near bottom after appending, keep feeding seamlessly
+  useEffect(() => {
+    if (
+      stage !== 'STEP_4' ||
+      transitionState.active ||
+      queueViewTab !== 'UP_NEXT' ||
+      isLoadingMore ||
+      !hasMoreTracks ||
+      queueSearch.trim()
+    ) {
+      return;
+    }
+    const el = queueScrollRef.current;
+    if (!el) return;
+    if (el.scrollHeight <= el.clientHeight + 80 || el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+      if (playlist.length < 150) {
+        void loadMoreTracks();
+      }
+    }
+  }, [
+    stage,
+    transitionState.active,
+    queueViewTab,
+    isLoadingMore,
+    hasMoreTracks,
+    queueSearch,
+    playlist.length,
+    loadMoreTracks,
+  ]);
+
+  const handleQueueScroll = () => {
+    const el = queueScrollRef.current;
+    if (
+      !el ||
+      queueViewTab !== 'UP_NEXT' ||
+      isLoadingMoreRef.current ||
+      !hasMoreTracksRef.current ||
+      queueSearch.trim()
+    ) {
+      return;
+    }
+    if (el.scrollTop + el.clientHeight >= el.scrollHeight - 280) {
+      void loadMoreTracks();
+    }
+  };
+
+  const executeRemoteSmartSearch = async (rawQuery: string) => {
+    const q = rawQuery.trim();
+    if (!q) return;
+    setIsSearchingRemote(true);
+    setLoadError('');
+    setSmartSearchStatus('Searching studio catalog...');
+    const results = await searchRealTracksDirect(q);
+    setIsSearchingRemote(false);
+    if (results.length > 0) {
+      const resultIds = new Set(results.map((r) => r.id));
+      const merged = [
+        ...results,
+        ...playlist.filter((t) => !resultIds.has(t.id)),
+      ];
+      setPlaylist(merged);
+      setTotalAvailableCount((prev) => Math.max(prev, merged.length));
+      // STRICT PAUSED ON LOAD: cue search result in PAUSED state until user taps PLAY
+      cueTrackPausedAtIndex(0, merged, playbackMode);
+      if (stage !== 'STEP_4') {
+        setPlayerActivated(true);
+        playerActivatedRef.current = true;
+        setStage('STEP_4');
+      }
+      setSmartSearchStatus(
+        `Cued paused (${results.length} found): ${results[0].title} — ${results[0].artist}`
+      );
+    } else {
+      const msg = `No tracks found for "${q}".`;
+      setLoadError(msg);
+      setSmartSearchStatus(msg);
+    }
+  };
+
+  const handleRemoteQueueSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await executeRemoteSmartSearch(queueSearch);
+  };
+
+  const handleSelectSmartChip = (chip: string) => {
+    setQueueSearch(chip);
+    void executeRemoteSmartSearch(chip);
+  };
+
+  const handleLoadOfflineFromSettings = (track: StreamTrack) => {
+    handleLoadRecentTrack(track);
+    setSettingsOpen(false);
+    if (stage !== 'STEP_4') {
+      setPlayerActivated(true);
+      playerActivatedRef.current = true;
+      setStage('STEP_4');
+    }
+  };
+
+  const handleModeToggle = (mode: PlaybackMode) => {
+    setPlaybackMode(mode);
+    playbackModeRef.current = mode;
+    realAudioPlayer.setPlaybackMode(mode);
+
+    if (mode === 'MAIN LINE' && currentTrack) {
+      setCurrentTime(currentTrack.hookStartSec);
+    } else if (
+      mode === 'FULL TRACK' &&
+      currentTrack &&
+      (currentTrack.durationSec < 60 ||
+        currentTrack.streamUrl.includes('itunes.apple.com'))
+    ) {
+      const targetTrackId = currentTrack.id;
+      const targetIdx = currentIndexRef.current;
+      const wasPlaying = isPlaying;
+      const targetSession = sessionIdRef.current;
+      void resolveFullLengthTrack(currentTrack).then((fullTrack) => {
+        if (!fullTrack || sessionIdRef.current !== targetSession) return;
+        setPlaylist((prev) => {
+          const updated = prev.map((t) => (t.id === targetTrackId ? fullTrack : t));
+          if (currentIndexRef.current === targetIdx) {
+            const upcoming = updated[(targetIdx + 1) % updated.length] ?? null;
+            setTrackDuration(fullTrack.durationSec);
+            if (wasPlaying) {
+              realAudioPlayer.advancePlayingTrack(fullTrack, 'FULL TRACK', upcoming);
+            } else {
+              realAudioPlayer.cueTrackPaused(fullTrack, 'FULL TRACK', upcoming);
+            }
+          }
+          return updated;
+        });
+      });
+    }
+  };
+
+  const handleGaplessToggle = () => {
+    setGaplessEnabled((prev) => !prev);
+  };
+
+  const handleNormalizationToggle = () => {
+    setNormalizationEnabled((prev) => !prev);
+  };
+
+  const handleHiResToggle = () => {
+    setHiResEnabled((prev) => !prev);
+  };
+
+  const handleVolumeChange = (val: number) => {
+    const clamped = Math.max(0, Math.min(1, Number(val.toFixed(2))));
+    setVolume(clamped);
+    realAudioPlayer.setVolume(clamped);
+  };
+
+  const handleCustomEqBandChange = (bandIndex: 0 | 1 | 2 | 3, value: number) => {
+    setEqPreset('Custom');
+    setCustomEqBands((prev) => {
+      const next: EqBands = [...prev] as EqBands;
+      next[bandIndex] = value;
+      return next;
+    });
+  };
+
+  const handleToggleOfflineSave = async (track: StreamTrack) => {
+    const alreadySaved = offlineTracks.some((item) => item.track.id === track.id);
+    if (alreadySaved) {
+      await removeOfflineTrack(track.id);
+      setOfflineTracks((prev) => prev.filter((item) => item.track.id !== track.id));
+      return;
+    }
+
+    if (savingOfflineIds.includes(track.id)) return;
+    setSavingOfflineIds((prev) => [...prev, track.id]);
+    setLoadError('');
+    const saved = await saveTrackOffline(track);
+    setSavingOfflineIds((prev) => prev.filter((id) => id !== track.id));
+    if (saved) {
+      setOfflineTracks((prev) => [
+        saved,
+        ...prev.filter((item) => item.track.id !== track.id),
+      ]);
+    } else {
+      setLoadError('Unable to cache audio offline for this stream.');
+    }
+  };
+
+  const handleRemoveOfflineSaved = async (trackId: string) => {
+    await removeOfflineTrack(trackId);
+    setOfflineTracks((prev) => prev.filter((item) => item.track.id !== trackId));
+  };
+
+  // Smart Gesture Controls helpers (active strictly when toggled ON in SETTINGS)
+  const showGestureBadge = (label: string) => {
+    setGestureFeedback(label);
+    if (gestureTimerRef.current !== null) {
+      window.clearTimeout(gestureTimerRef.current);
+    }
+    gestureTimerRef.current = window.setTimeout(() => {
+      setGestureFeedback('');
+    }, 1500);
+  };
+
+  const isInteractiveGestureTarget = (target: EventTarget | null): boolean => {
+    if (!(target instanceof HTMLElement)) return false;
+    return Boolean(
+      target.closest('button, input, a, [role="slider"], .rk-queue-scroll')
+    );
+  };
+
+  const handleDeckTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (!smartGesturesEnabled || isInteractiveGestureTarget(e.target)) return;
+    const touch = e.touches[0];
+    if (touch) {
+      touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    }
+  };
+
+  const handleDeckTouchEnd = (e: React.TouchEvent<HTMLElement>) => {
+    if (!smartGesturesEnabled || !touchStartRef.current) return;
+    const touch = e.changedTouches[0];
+    const start = touchStartRef.current;
+    touchStartRef.current = null;
+    if (!touch) return;
+
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+
+    if (absX < 52 && absY < 52) return;
+
+    if (absX >= absY) {
+      if (dx < -52) {
+        handleManualNextTrack();
+        showGestureBadge('SWIPE LEFT · NEXT TRACK');
+      } else if (dx > 52) {
+        handleManualPrevTrack();
+        showGestureBadge('SWIPE RIGHT · PREV (PAUSED)');
+      }
+    } else if (dy < -52) {
+      const nextVol = Math.min(1, Number((volume + 0.12).toFixed(2)));
+      handleVolumeChange(nextVol);
+      showGestureBadge(`SWIPE UP · VOL ${Math.round(nextVol * 100)}%`);
+    } else if (dy > 52) {
+      const nextVol = Math.max(0, Number((volume - 0.12).toFixed(2)));
+      handleVolumeChange(nextVol);
+      showGestureBadge(`SWIPE DOWN · VOL ${Math.round(nextVol * 100)}%`);
+    }
+  };
+
+  const handleDeckDoubleClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (!smartGesturesEnabled || isInteractiveGestureTarget(e.target)) return;
+    realAudioPlayer.togglePlay();
+    showGestureBadge(isPlaying ? 'DOUBLE TAP · PAUSED' : 'DOUBLE TAP · PLAYING');
+  };
+
+  const openSettings = () => {
+    setDailyMixes(getPersonalizedDailyMixes());
+    setCachedSession(loadCachedSession());
+    setRecentTracks(loadRecentTracks());
+    setSettingsOpen(true);
+  };
+
+  // Realistic large catalog display for current track index (e.g., Track 1 of 1,482)
+  const displayCatalogTotal = useMemo(() => {
+    const base = Math.max(playlist.length, totalAvailableCount);
+    if (base > 100) return base.toLocaleString();
+    return playlist.length.toLocaleString();
+  }, [playlist.length, totalAvailableCount]);
+
+  const upcomingCount = Math.max(0, playlist.length - 1);
+  const queueCountBadge = upcomingCount >= 99 ? '99+' : `${upcomingCount}`;
+
+  // ===========================================================================
+  // INITIAL MUSIC-THEMED LAUNCH SPLASH ANIMATION
+  // ===========================================================================
+  if (isInitialLoading) {
+    return <LaunchSplash progress={initialProgress} />;
+  }
+
+  return (
+    <div className="relative min-h-screen flex flex-col overflow-x-hidden bg-[var(--rk-bg)] text-[var(--rk-text)]">
+      {/* Casual Mode Fluid Organic Clip-Path Ambient Shapes (No Photos, Pure Geometry) */}
+      {isCasual && (
+        <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+          <div className="rk-organic-blob-1 absolute -top-28 -right-20 h-[420px] w-[420px] bg-[#c2593f]/[0.08]" />
+          <div className="rk-organic-blob-2 absolute bottom-10 -left-28 h-[360px] w-[460px] bg-[#1c2541]/[0.06]" />
+          <div className="rk-organic-wave-ribbon absolute inset-x-0 bottom-0 h-32 bg-[#c2593f]/[0.04]" />
+        </div>
+      )}
+
+      {/* Ambient Lighting Transitions Backdrop (Stage-aware soft directional lighting) */}
+      {designSettings.ambientTransitionsEnabled && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0 overflow-hidden"
+        >
+          <div
+            className="absolute -top-32 h-[440px] w-[440px] rounded-full blur-[110px] transition-[transform,opacity] ease-out"
+            style={{
+              transitionDuration: 'var(--rk-ambient-duration)',
+              background:
+                'radial-gradient(circle, rgba(var(--rk-adaptive-glow-rgb), 0.26) 0%, transparent 72%)',
+              transform:
+                stage === 'WELCOME'
+                  ? 'translate3d(10vw, 0, 0) scale(1)'
+                  : stage === 'STEP_1'
+                    ? 'translate3d(42vw, 4vh, 0) scale(1.06)'
+                    : stage === 'STEP_2'
+                      ? 'translate3d(62vw, 10vh, 0) scale(1.1)'
+                      : stage === 'STEP_3'
+                        ? 'translate3d(24vw, 14vh, 0) scale(1.05)'
+                        : 'translate3d(48vw, 6vh, 0) scale(1.16)',
+            }}
+          />
+          <div
+            className="absolute -bottom-36 h-[420px] w-[460px] rounded-full blur-[120px] transition-[transform,opacity] ease-out"
+            style={{
+              transitionDuration: 'var(--rk-ambient-duration)',
+              background:
+                'radial-gradient(circle, rgba(var(--rk-adaptive-glow-rgb), 0.18) 0%, transparent 74%)',
+              transform:
+                stage === 'STEP_4'
+                  ? 'translate3d(12vw, -6vh, 0) scale(1.14)'
+                  : stage === 'WELCOME'
+                    ? 'translate3d(55vw, 0, 0) scale(0.96)'
+                    : 'translate3d(28vw, -2vh, 0) scale(1.02)',
+            }}
+          />
+          <div
+            key={`ambient-flare-${stage}-${transitionState.active ? 'tx' : 'ready'}`}
+            className="rk-ambient-flare absolute inset-y-0 -left-1/4 w-[150%]"
+            style={{
+              background:
+                designSettings.ambientTransitionStyle === 'horizon'
+                  ? 'linear-gradient(90deg, transparent 0%, rgba(var(--rk-adaptive-glow-rgb), 0.12) 48%, transparent 100%)'
+                  : designSettings.ambientTransitionStyle === 'pulse'
+                    ? 'radial-gradient(circle at 50% 45%, rgba(var(--rk-adaptive-glow-rgb), 0.14) 0%, transparent 62%)'
+                    : 'radial-gradient(ellipse at 50% 25%, rgba(var(--rk-adaptive-glow-rgb), 0.14) 0%, transparent 68%)',
+            }}
+          />
+        </div>
+      )}
+
+      {/* Persistent Top Header on Every Screen */}
+      <header className="sticky top-0 z-30 border-b border-[var(--rk-border)] bg-[var(--rk-bg)]/90 backdrop-blur-md">
+        <div
+          className={`mx-auto flex items-center justify-between gap-4 px-5 py-4 sm:px-8 ${
+            isCasual && stage === 'STEP_4' ? 'max-w-6xl' : 'max-w-4xl'
+          }`}
+        >
+          {/* Top-Left: Clickable RK07 Logo + Back Button */}
+          <div className="flex items-center gap-4 min-w-0">
+            <button
+              type="button"
+              onClick={handleResetToWelcome}
+              title="Reset session and return to Welcome Screen"
+              className="font-display text-2xl font-bold tracking-tight text-[var(--rk-text)] transition-opacity hover:opacity-75 whitespace-nowrap shrink-0"
+            >
+              RK07
+            </button>
+
+            {stage !== 'WELCOME' && !transitionState.active && (
+              <button
+                type="button"
+                onClick={handleBack}
+                className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)] px-3.5 py-1.5 text-xs font-semibold tracking-wide text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] hover:bg-[var(--rk-surface-alt)] whitespace-nowrap shrink-0"
+              >
+                ← BACK
+              </button>
+            )}
+          </div>
+
+          {/* Right: Step Counter + SETTINGS Button */}
+          <div className="flex items-center gap-3 shrink-0">
+            {stage !== 'WELCOME' && !transitionState.active && (
+              <span className="hidden text-xs font-medium text-[var(--rk-text-muted)] tabular-nums sm:inline">
+                {stage === 'STEP_1' && 'Step 1 of 4 · Language'}
+                {stage === 'STEP_2' && 'Step 2 of 4 · Mood & Category'}
+                {stage === 'STEP_3' && 'Step 3 of 4 · Artists'}
+                {stage === 'STEP_4' && 'Step 4 of 4 · Player'}
+              </span>
+            )}
+
+            <button
+              type="button"
+              onClick={openSettings}
+              className={`rk-btn border px-4 py-2 text-xs font-semibold tracking-wider whitespace-nowrap shrink-0 ${
+                playerActivated
+                  ? 'border-[var(--rk-accent)]/60 bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-accent)]'
+                  : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] hover:bg-[var(--rk-surface-alt)]'
+              }`}
+            >
+              {playerActivated ? 'SETTINGS · PLAYER ON' : 'SETTINGS'}
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Area */}
+      <main
+        className={`relative z-10 mx-auto flex w-full flex-1 flex-col justify-center px-4 sm:px-8 ${
+          stage === 'STEP_1' || stage === 'STEP_2' || stage === 'STEP_3'
+            ? 'max-w-4xl py-3 sm:py-4'
+            : isCasual && stage === 'STEP_4'
+              ? 'max-w-6xl py-6 sm:py-8'
+              : 'max-w-4xl py-6 sm:py-8'
+        }`}
+      >
+        {/* 2.2-Second Screen Transition Overlay */}
+        {transitionState.active ? (
+          <section
+            aria-live="polite"
+            className="rk-card rk-glow-frame rk-ambient-stage relative mx-auto w-full max-w-md overflow-hidden border border-[var(--rk-border)] bg-[var(--rk-surface)] p-8 text-center sm:p-10"
+          >
+            {designSettings.ambientTransitionsEnabled && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -inset-12 opacity-40 blur-2xl"
+                style={{
+                  background:
+                    'radial-gradient(circle, rgba(var(--rk-adaptive-glow-rgb), 0.35) 0%, transparent 68%)',
+                }}
+              />
+            )}
+            <div className="relative z-10">
+              <div className="text-xs font-semibold tracking-[0.2em] text-[var(--rk-text-muted)]">
+                RK07 STUDIO
+              </div>
+              <h2 className="mt-3 font-display text-xl font-bold text-[var(--rk-text)]">
+                {transitionState.message}
+              </h2>
+              <div className="mt-6 h-2 w-full overflow-hidden rounded-full bg-[var(--rk-surface-alt)]">
+                <div
+                  className="h-full rounded-full bg-[var(--rk-accent)] transition-[width] duration-75"
+                  style={{ width: `${transitionState.progress}%` }}
+                />
+              </div>
+              <p className="mt-3 font-mono text-xs tabular-nums text-[var(--rk-text-muted)]">
+                {transitionState.progress}%
+              </p>
+            </div>
+          </section>
+        ) : (
+          <div key={stage} className="rk-ambient-stage w-full">
+            {stage === 'WELCOME' ? (
+          /* STEP 1 (WELCOME SCREEN: STRICTLY BRANDING, INTRO TEXT & START BUTTON) */
+          <section
+            className={`rk-card rk-glow-frame mx-auto w-full max-w-3xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-8 sm:p-12 ${
+              isCasual
+                ? 'grid grid-cols-1 items-center gap-8 md:grid-cols-12 text-left'
+                : 'text-center'
+            }`}
+          >
+            <div className={isCasual ? 'md:col-span-8' : ''}>
+              <p className="text-xs font-semibold tracking-[0.2em] text-[var(--rk-text-muted)]">
+                CURATED STUDIO AUDIO ENGINE
+              </p>
+              <h1 className="mt-3 font-display text-4xl font-bold tracking-tight text-[var(--rk-text)] sm:text-5xl">
+                WELCOME TO RK07
+              </h1>
+              <p
+                className={`mt-4 text-sm leading-relaxed text-[var(--rk-text-muted)] ${
+                  isCasual ? 'max-w-md' : 'mx-auto max-w-md'
+                }`}
+              >
+                Select your languages, moods, and artists to build an expansive, gapless music queue with synchronized live lyrics. Tracks load paused and ready for your cue.
+              </p>
+            </div>
+
+            <div
+              className={
+                isCasual
+                  ? 'md:col-span-4 flex flex-col items-stretch md:items-end justify-center gap-3'
+                  : 'mt-8 flex justify-center'
+              }
+            >
+              <div className="relative flex w-full max-w-xs justify-center">
+                {designSettings.startButtonGlowEnabled && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -inset-2 rounded-full bg-[var(--rk-accent)] opacity-30 blur-xl transition-opacity duration-300"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={handleWelcomeStart}
+                  className={`rk-btn relative z-10 w-full bg-[var(--rk-accent)] px-8 py-4 text-sm font-bold tracking-[0.16em] text-[var(--rk-accent-text)] transition-opacity hover:opacity-90 ${
+                    designSettings.startButtonGlowEnabled ? 'rk-start-ambient-glow' : ''
+                  }`}
+                >
+                  START
+                </button>
+              </div>
+              {isCasual && (
+                <span className="text-[11px] font-medium text-[var(--rk-text-muted)] md:text-right">
+                  Organic Studio · Gapless Dual-Deck
+                </span>
+              )}
+            </div>
+          </section>
+        ) : stage === 'STEP_1' ? (
+          /* STEP 1: LANGUAGE SELECTION (Compact 2-Column Grid, Zero Page Scroll) */
+          <section aria-label="Language Selection" className="space-y-3 sm:space-y-4">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h1 className="font-display text-xl font-bold tracking-tight text-[var(--rk-text)] sm:text-2xl">
+                  Select Language
+                </h1>
+                <p className="mt-0.5 text-xs text-[var(--rk-text-muted)] sm:text-sm">
+                  Choose one or more linguistic catalogs for your session.
+                </p>
+              </div>
+              {selectedLanguages.length > 0 && (
+                <span className="font-mono text-xs font-semibold tabular-nums text-[var(--rk-accent)]">
+                  {selectedLanguages.length} selected
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 sm:gap-3">
+              {LANGUAGE_ITEMS.map((item) => {
+                const selected = selectedLanguages.includes(item.id);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => toggleLanguage(item.id)}
+                    className={`rk-card flex flex-col justify-between border p-3 text-left sm:p-3.5 ${
+                      selected
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                        : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="truncate text-xs font-bold tracking-wide sm:text-sm">
+                        {item.id}
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-semibold tabular-nums whitespace-nowrap shrink-0 sm:text-xs ${
+                          selected ? 'opacity-90' : 'text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {item.countLabel}
+                      </span>
+                    </div>
+                    <div
+                      className={`mt-1 truncate text-[11px] ${
+                        selected ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {item.subtitle}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {validationNotice && (
+              <p className="text-xs font-medium text-[var(--rk-accent)] sm:text-sm">
+                {validationNotice}
+              </p>
+            )}
+
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleStep1Next}
+                className="rk-btn w-full bg-[var(--rk-accent)] py-3.5 text-xs font-bold tracking-[0.18em] text-[var(--rk-accent-text)] transition-opacity hover:opacity-90 sm:text-sm"
+              >
+                NEXT
+              </button>
+            </div>
+          </section>
+        ) : stage === 'STEP_2' ? (
+          /* STEP 2: MOOD & CATEGORY SELECTION (Compact 2-Column Grid, Zero Page Scroll) */
+          <section aria-label="Mood and Category Selection" className="space-y-3 sm:space-y-3.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h1 className="font-display text-xl font-bold tracking-tight text-[var(--rk-text)] sm:text-2xl">
+                  Select Mood &amp; Category
+                </h1>
+                <p className="mt-0.5 text-xs text-[var(--rk-text-muted)] sm:text-sm">
+                  Pick one or more moods or dedicated archive suites.
+                </p>
+              </div>
+              {selectedMoods.length > 0 && (
+                <span className="font-mono text-xs font-semibold tabular-nums text-[var(--rk-accent)]">
+                  {selectedMoods.length} selected
+                </span>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 sm:gap-2.5">
+              {MOOD_ITEMS.map((item) => {
+                const selected = selectedMoods.includes(item.id);
+                const isRetroBadge = Boolean(item.badgeText);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => toggleMood(item.id)}
+                    className={`rk-card flex flex-col justify-between border p-2.5 text-left sm:p-3 ${
+                      selected
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                        : isRetroBadge
+                          ? 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-accent)]'
+                          : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                    }`}
+                  >
+                    <div className="flex items-baseline justify-between gap-1.5">
+                      <span className="flex min-w-0 items-center gap-1.5 text-xs font-bold tracking-wide sm:text-sm">
+                        <span aria-hidden="true" className="shrink-0">{item.emoji}</span>
+                        <span className="truncate">{item.id}</span>
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                          selected ? 'opacity-90' : 'text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {item.countLabel}
+                      </span>
+                    </div>
+
+                    <p
+                      className={`mt-1 truncate text-[10px] sm:text-[11px] ${
+                        selected ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {item.subtitle}
+                    </p>
+                  </button>
+                );
+              })}
+
+              {SPECIAL_ARCHIVE_ITEMS.map((item) => {
+                const selected = selectedMoods.includes(item.id);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => toggleMood(item.id)}
+                    className={`rk-card flex flex-col justify-between border p-2.5 text-left sm:p-3 ${
+                      selected
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                        : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:bg-[var(--rk-surface-alt)]'
+                    }`}
+                  >
+                    <div className="flex items-baseline justify-between gap-1.5">
+                      <span className="flex min-w-0 items-center gap-1.5 text-xs font-bold tracking-wide sm:text-sm">
+                        <span aria-hidden="true" className="shrink-0">{item.emoji}</span>
+                        <span className="truncate">
+                          {item.id === 'OLD SONGS ARCHIVE'
+                            ? 'RETRO ARCHIVE'
+                            : item.id}
+                        </span>
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                          selected ? 'opacity-90' : 'text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {item.countLabel}
+                      </span>
+                    </div>
+
+                    <p
+                      className={`mt-1 truncate text-[10px] sm:text-[11px] ${
+                        selected ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {item.subtitle}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {validationNotice && (
+              <p className="text-xs font-medium text-[var(--rk-accent)] sm:text-sm">
+                {validationNotice}
+              </p>
+            )}
+
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleStep2Next}
+                className="rk-btn w-full bg-[var(--rk-accent)] py-3.5 text-xs font-bold tracking-[0.18em] text-[var(--rk-accent-text)] transition-opacity hover:opacity-90 sm:text-sm"
+              >
+                NEXT
+              </button>
+            </div>
+          </section>
+        ) : stage === 'STEP_3' ? (
+          /* STEP 3: ARTIST DIRECTORY (Compact 2-Column Grid, Zero Page Scroll & Pinned NEXT) */
+          <section aria-label="Artist Directory" className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h1 className="font-display text-xl font-bold tracking-tight text-[var(--rk-text)] sm:text-2xl">
+                  Artist Directory
+                </h1>
+                <p className="mt-0.5 truncate text-xs text-[var(--rk-text-muted)] sm:text-sm">
+                  Select artists or tap Select All / Skip for the full library.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleSelectAllOrSkipArtists}
+                className={`rk-btn border px-3.5 py-2 text-[11px] font-bold tracking-wider whitespace-nowrap shrink-0 sm:px-4 sm:text-xs ${
+                  skipArtistsMode || selectedArtists.length === 0
+                    ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                    : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:bg-[var(--rk-surface-alt)]'
+                }`}
+              >
+                SELECT ALL / SKIP
+              </button>
+            </div>
+
+            <div>
+              <input
+                type="text"
+                value={artistQuery}
+                onChange={(e) => setArtistQuery(e.target.value)}
+                placeholder="SEARCH ARTIST..."
+                aria-label="Search artist"
+                className="rk-btn w-full border border-[var(--rk-border)] bg-[var(--rk-surface)] px-4 py-2.5 text-xs text-[var(--rk-text)] placeholder:text-[var(--rk-text-muted)] focus:border-[var(--rk-border-strong)] focus:outline-none sm:text-sm"
+              />
+            </div>
+
+            <div className="grid max-h-[calc(100dvh-295px)] min-h-[170px] grid-cols-2 gap-2 overflow-y-auto pr-1 sm:gap-2.5 rk-queue-scroll">
+              {visibleArtists.length === 0 ? (
+                <div className="rk-card col-span-full border border-[var(--rk-border)] bg-[var(--rk-surface)] p-5 text-center text-xs text-[var(--rk-text-muted)] sm:text-sm">
+                  No artists match “{artistQuery}” — tap NEXT to curate from your selected languages and moods.
+                </div>
+              ) : (
+                visibleArtists.map((artist) => {
+                  const selected = selectedArtists.includes(artist.name);
+                  return (
+                    <button
+                      key={artist.name}
+                      type="button"
+                      onClick={() => toggleArtist(artist.name)}
+                      className={`rk-card flex items-center justify-between gap-2 border px-3 py-2.5 text-left sm:px-3.5 sm:py-3 ${
+                        selected
+                          ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                      }`}
+                    >
+                      <span className="truncate text-xs font-bold sm:text-sm">
+                        {artist.name}
+                      </span>
+                      <span
+                        className={`font-mono text-[10px] font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                          selected ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {artist.trackCountLabel}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={handleStep3Next}
+                className="rk-btn w-full bg-[var(--rk-accent)] py-3.5 text-xs font-bold tracking-[0.18em] text-[var(--rk-accent-text)] transition-opacity hover:opacity-90 sm:text-sm"
+              >
+                NEXT
+              </button>
+            </div>
+          </section>
+        ) : (
+          /* STEP 4 (PLAYER): SEPARATED UI SECTIONS & DUAL-SCROLL QUEUE
+             - Casual Mode renders an asymmetrical 7/5 studio split with fluid rounded cards & pill buttons
+             - Dark / Light Modes render clean stacked separated containers */
+          <div
+            className={`w-full ${
+              isCasual
+                ? 'grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start'
+                : 'space-y-5'
+            }`}
+          >
+            {/* Left / Top Player Deck Sections (1, 2, 3) */}
+            <div className={isCasual ? 'space-y-5 lg:col-span-7' : 'space-y-5'}>
+              {/* SECTION 1: NOW PLAYING, WAVEFORM, OFFLINE SAVE & GESTURE DECK */}
+              <section
+                aria-label="Section 1 Now Playing and Waveform"
+                onTouchStart={handleDeckTouchStart}
+                onTouchEnd={handleDeckTouchEnd}
+                onDoubleClick={handleDeckDoubleClick}
+                className="rk-card rk-glow-frame border border-[var(--rk-border)] bg-[var(--rk-surface)] p-6 sm:p-7"
+              >
+                {currentTrack ? (
+                  <>
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs font-bold tracking-wider text-[var(--rk-text-muted)]">
+                          <span>
+                            {isBuffering
+                              ? 'BUFFERING STREAM...'
+                              : isPlaying
+                                ? `PLAYING · ${playbackMode}`
+                                : `PAUSED · TAP PLAY TO START (${playbackMode})`}
+                          </span>
+                          {hiResEnabled && (
+                            <span className="rk-btn border border-[var(--rk-accent)]/40 bg-[var(--rk-surface-alt)] px-2 py-0.5 font-mono text-[10px] font-bold tracking-wider text-[var(--rk-accent)]">
+                              {currentTrack.audioQuality || '320 KBPS HI-RES'}
+                            </span>
+                          )}
+                          {gestureFeedback && (
+                            <span className="rk-btn bg-[var(--rk-accent)] px-2 py-0.5 font-mono text-[10px] font-bold tracking-wider text-[var(--rk-accent-text)]">
+                              {gestureFeedback}
+                            </span>
+                          )}
+                        </div>
+                        <h1 className="mt-1.5 truncate font-display text-2xl font-bold tracking-tight text-[var(--rk-text)] sm:text-3xl">
+                          {currentTrack.title}
+                        </h1>
+                        <p className="mt-1 truncate text-sm font-medium text-[var(--rk-text-muted)]">
+                          {currentTrack.artist}
+                          {currentTrack.album ? ` · ${currentTrack.album}` : ''}
+                          {currentTrack.year ? ` (${currentTrack.year})` : ''}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-col items-end gap-2 shrink-0">
+                        <div className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] px-3.5 py-1.5 font-mono text-xs tabular-nums text-[var(--rk-text-muted)]">
+                          Track {currentIndex + 1} of {displayCatalogTotal}
+                        </div>
+                        {(() => {
+                          const isSavedOffline = offlineTracks.some(
+                            (o) => o.track.id === currentTrack.id
+                          );
+                          const isSavingOffline = savingOfflineIds.includes(
+                            currentTrack.id
+                          );
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => void handleToggleOfflineSave(currentTrack)}
+                              disabled={isSavingOffline}
+                              className={`rk-btn border px-3 py-1 text-[11px] font-bold tracking-wider transition-colors ${
+                                isSavedOffline
+                                  ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                                  : 'border-[var(--rk-border)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                              }`}
+                            >
+                              {isSavingOffline
+                                ? 'SAVING...'
+                                : isSavedOffline
+                                  ? 'SAVED OFFLINE'
+                                  : 'SAVE OFFLINE'}
+                            </button>
+                          );
+                        })()}
+                      </div>
+                    </div>
+
+                    <div className="mt-6">
+                      <ClassicWaveformBar
+                        waveformBars={currentTrack.waveformBars}
+                        currentTime={currentTime}
+                        duration={trackDuration || currentTrack.durationSec}
+                        hookStartSec={currentTrack.hookStartSec}
+                        mainLineDurationSec={currentTrack.mainLineDurationSec}
+                        playbackMode={playbackMode}
+                        isPlaying={isPlaying}
+                        eqPreset={eqPreset}
+                        interactiveEnabled={designSettings.interactiveWaveformEnabled}
+                        visualizerStyle={designSettings.waveformStyle}
+                        onSeek={(sec) => {
+                          setCurrentTime(sec);
+                          realAudioPlayer.seekTo(sec);
+                        }}
+                      />
+                    </div>
+
+                    {loadError && (
+                      <p className="mt-3 text-xs font-medium text-[var(--rk-accent)]">
+                        {loadError}
+                      </p>
+                    )}
+
+                    {/* Integrated Synchronized Live Lyrics inside Now Playing */}
+                    <LiveLyricsPanel
+                      track={currentTrack}
+                      currentTime={currentTime}
+                      duration={trackDuration || currentTrack.durationSec}
+                      isPlaying={isPlaying}
+                      onSeek={(sec) => {
+                        setCurrentTime(sec);
+                        realAudioPlayer.seekTo(sec);
+                      }}
+                      onVocalHookResolved={handleVocalHookResolved}
+                    />
+                  </>
+                ) : (
+                  <div className="py-6 text-center text-sm text-[var(--rk-text-muted)]">
+                    {loadError || 'No track currently loaded.'}
+                  </div>
+                )}
+              </section>
+
+              {/* SECTION 2: PLAYBACK MODE, SMART CROSSFADE & HI-RES AUDIO */}
+              <section
+                aria-label="Section 2 Playback Mode Buttons"
+                className="rk-card rk-glow-frame border border-[var(--rk-border)] bg-[var(--rk-surface)] p-4 sm:p-5 space-y-3"
+              >
+                <div className="grid grid-cols-2 gap-3.5">
+                  <button
+                    type="button"
+                    onClick={() => handleModeToggle('MAIN LINE')}
+                    className={`rk-btn border py-3.5 px-4 text-center ${
+                      playbackMode === 'MAIN LINE'
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                        : 'border-[var(--rk-border)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                    }`}
+                  >
+                    <div className="text-xs font-bold tracking-[0.14em] sm:text-sm">
+                      MAIN LINE
+                    </div>
+                    <div
+                      className={`mt-0.5 text-[11px] ${
+                        playbackMode === 'MAIN LINE'
+                          ? 'opacity-85'
+                          : 'text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      Loops primary vocal chorus
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleModeToggle('FULL TRACK')}
+                    className={`rk-btn border py-3.5 px-4 text-center ${
+                      playbackMode === 'FULL TRACK'
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                        : 'border-[var(--rk-border)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                    }`}
+                  >
+                    <div className="text-xs font-bold tracking-[0.14em] sm:text-sm">
+                      FULL TRACK
+                    </div>
+                    <div
+                      className={`mt-0.5 text-[11px] ${
+                        playbackMode === 'FULL TRACK'
+                          ? 'opacity-85'
+                          : 'text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      Unrestricted full-song playback
+                    </div>
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-3 border-t border-[var(--rk-border)] pt-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      Studio Engine Status
+                    </div>
+                    <div className="text-[11px] text-[var(--rk-text-muted)]">
+                      Gapless {gaplessEnabled ? 'ON' : 'OFF'} · Normalization{' '}
+                      {normalizationEnabled ? 'ON' : 'OFF'} · Hi-Res{' '}
+                      {hiResEnabled ? 'ON' : 'OFF'} (managed in Settings)
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={openSettings}
+                      className="rk-btn border border-[var(--rk-border-strong)] bg-[var(--rk-surface-alt)] px-3.5 py-1.5 text-xs font-bold tracking-wider text-[var(--rk-text)] hover:border-[var(--rk-accent)] whitespace-nowrap"
+                    >
+                      CONFIGURE IN SETTINGS
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              {/* SECTION 3: SEPARATE CONTROL BUTTONS & VOLUME SLIDER */}
+              <section
+                aria-label="Section 3 Isolated Control Deck"
+                className="rk-card rk-glow-frame border border-[var(--rk-border)] bg-[var(--rk-surface)] p-5 space-y-5"
+              >
+                <div className="grid grid-cols-3 gap-3.5">
+                  <button
+                    type="button"
+                    onClick={handleManualPrevTrack}
+                    className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] py-3.5 text-xs font-bold tracking-[0.14em] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] sm:text-sm"
+                  >
+                    PREV
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => realAudioPlayer.togglePlay()}
+                    className="rk-btn bg-[var(--rk-accent)] py-3.5 text-xs font-bold tracking-[0.14em] text-[var(--rk-accent-text)] hover:opacity-90 sm:text-sm"
+                  >
+                    {isPlaying ? 'PAUSE' : 'PLAY'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleManualNextTrack}
+                    className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] py-3.5 text-xs font-bold tracking-[0.14em] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] sm:text-sm"
+                  >
+                    NEXT TRACK
+                  </button>
+                </div>
+
+                {/* Separate VOLUME Slider Bar */}
+                <div className="flex items-center gap-4 border-t border-[var(--rk-border)] pt-4">
+                  <label
+                    htmlFor="rk07-volume"
+                    className="text-xs font-bold tracking-[0.14em] text-[var(--rk-text-muted)] whitespace-nowrap"
+                  >
+                    VOLUME
+                  </label>
+                  <div className="relative flex flex-1 items-center">
+                    <div className="pointer-events-none absolute inset-x-0 h-1.5 overflow-hidden rounded-full bg-[var(--rk-border)]">
+                      <div
+                        className="h-full rounded-full bg-[var(--rk-accent)]"
+                        style={{ width: `${Math.round(volume * 100)}%` }}
+                      />
+                    </div>
+                    <input
+                      id="rk07-volume"
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.01}
+                      value={volume}
+                      onChange={(e) => handleVolumeChange(Number(e.target.value))}
+                      className="rk-volume-slider relative z-10 w-full"
+                    />
+                  </div>
+                  <span className="w-11 text-right font-mono text-xs tabular-nums text-[var(--rk-text)]">
+                    {Math.round(volume * 100)}%
+                  </span>
+                </div>
+
+                {/* Minimalist EQ & TIMER Controls */}
+                <div className="border-t border-[var(--rk-border)] pt-4 space-y-3">
+                  <div className="grid grid-cols-2 gap-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEqMenuOpen((prev) => !prev);
+                        setTimerMenuOpen(false);
+                      }}
+                      aria-expanded={eqMenuOpen}
+                      className={`rk-btn flex items-center justify-between gap-2 border px-4 py-2.5 text-xs font-bold tracking-wider ${
+                        eqMenuOpen || eqPreset !== 'Flat'
+                          ? 'border-[var(--rk-accent)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)]'
+                          : 'border-[var(--rk-border)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                      }`}
+                    >
+                      <span>EQ</span>
+                      <span className="font-mono text-[11px] font-medium text-[var(--rk-accent)] truncate">
+                        {eqPreset}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTimerMenuOpen((prev) => !prev);
+                        setEqMenuOpen(false);
+                      }}
+                      aria-expanded={timerMenuOpen}
+                      className={`rk-btn flex items-center justify-between gap-2 border px-4 py-2.5 text-xs font-bold tracking-wider ${
+                        timerMenuOpen || sleepMinutes !== null
+                          ? 'border-[var(--rk-accent)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)]'
+                          : 'border-[var(--rk-border)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                      }`}
+                    >
+                      <span>TIMER</span>
+                      <span className="font-mono text-[11px] font-medium tabular-nums text-[var(--rk-accent)]">
+                        {sleepMinutes !== null ? formatCountdown(sleepRemainingSec) : 'OFF'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {/* Discrete & Customisable EQ Preset Menu */}
+                  {eqMenuOpen && (
+                    <div
+                      role="region"
+                      aria-label="Equalizer Acoustic Presets"
+                      className="rounded-2xl border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] p-3.5 space-y-3"
+                    >
+                      <div className="flex items-center justify-between px-1 text-[11px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                        <span>CUSTOMISABLE STUDIO EQUALIZER</span>
+                        <button
+                          type="button"
+                          onClick={() => setEqMenuOpen(false)}
+                          className="text-[var(--rk-text)] hover:opacity-75"
+                        >
+                          DONE
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {EQ_PRESETS.map((preset) => {
+                          const active = eqPreset === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              onClick={() => {
+                                setEqPreset(preset.id);
+                                if (preset.id !== 'Custom') {
+                                  setEqMenuOpen(false);
+                                }
+                              }}
+                              className={`rk-btn border px-3 py-2 text-left transition-colors ${
+                                preset.id === 'Custom' ? 'col-span-2' : ''
+                              } ${
+                                active
+                                  ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                                  : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                              }`}
+                            >
+                              <div className="text-xs font-bold">{preset.id}</div>
+                              <div
+                                className={`mt-0.5 truncate text-[10px] ${
+                                  active ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                                }`}
+                              >
+                                {preset.detail}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {eqPreset === 'Custom' && (
+                        <div className="rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-3 space-y-2.5">
+                          <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                            <span>4-BAND STUDIO CURVE (-9 dB TO +9 dB)</span>
+                            <button
+                              type="button"
+                              onClick={() => setCustomEqBands([0, 0, 0, 0])}
+                              className="text-[var(--rk-accent)] hover:opacity-80"
+                            >
+                              RESET FLAT
+                            </button>
+                          </div>
+                          {CUSTOM_EQ_BAND_META.map((band, bandIdx) => {
+                            const typedIdx = bandIdx as 0 | 1 | 2 | 3;
+                            const val = customEqBands[typedIdx];
+                            return (
+                              <div key={band.freq} className="flex items-center gap-3">
+                                <span className="w-20 shrink-0 text-[11px] font-semibold text-[var(--rk-text)]">
+                                  {band.label}{' '}
+                                  <span className="font-mono text-[10px] text-[var(--rk-text-muted)]">
+                                    {band.freq}
+                                  </span>
+                                </span>
+                                <input
+                                  type="range"
+                                  min={-9}
+                                  max={9}
+                                  step={0.5}
+                                  aria-label={`${band.label} ${band.freq} gain`}
+                                  value={val}
+                                  onChange={(e) =>
+                                    handleCustomEqBandChange(
+                                      typedIdx,
+                                      Number(e.target.value)
+                                    )
+                                  }
+                                  className="rk-volume-slider flex-1"
+                                />
+                                <span className="w-12 shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--rk-accent)]">
+                                  {val > 0 ? `+${val}` : val} dB
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Discrete Sleep Timer Menu */}
+                  {timerMenuOpen && (
+                    <div
+                      role="region"
+                      aria-label="Sleep Timer Options"
+                      className="rounded-2xl border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] p-3 space-y-2"
+                    >
+                      <div className="flex items-center justify-between px-1 text-[11px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                        <span>SLEEP TIMER · GRACEFUL FADE-OUT</span>
+                        <button
+                          type="button"
+                          onClick={() => setTimerMenuOpen(false)}
+                          className="text-[var(--rk-text)] hover:opacity-75"
+                        >
+                          DONE
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-5 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSleepTimer(null)}
+                          className={`rk-btn border py-2 text-xs font-bold ${
+                            sleepMinutes === null
+                              ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                              : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                          }`}
+                        >
+                          OFF
+                        </button>
+                        {SLEEP_TIMER_OPTIONS.map((mins) => {
+                          const active = sleepMinutes === mins;
+                          return (
+                            <button
+                              key={mins}
+                              type="button"
+                              onClick={() => handleSelectSleepTimer(mins)}
+                              className={`rk-btn border py-2 font-mono text-xs font-bold tabular-nums ${
+                                active
+                                  ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                                  : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                              }`}
+                            >
+                              {mins}m
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+
+            {/* SECTION 4: INDEPENDENT SCROLLABLE UP NEXT QUEUE, SMART SEARCH & OFFLINE LIBRARY */}
+            <section
+              aria-label="Section 4 Independent Scrollable Up Next Queue"
+              className={`rk-card rk-glow-frame flex flex-col overflow-hidden border border-[var(--rk-border-strong)]/60 bg-[var(--rk-surface)] p-5 ${
+                isCasual ? 'h-[560px] lg:col-span-5 lg:h-[720px] lg:sticky lg:top-24' : 'h-[450px]'
+              }`}
+            >
+              {/* Fixed Queue Header + UP NEXT / RECENT / OFFLINE Tab + Smart Keyword Search */}
+              <div className="flex flex-col gap-3 border-b border-[var(--rk-border)] pb-4 shrink-0">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-sm font-bold tracking-wider text-[var(--rk-text)]">
+                      {queueViewTab === 'UP_NEXT'
+                        ? `UP NEXT (${queueCountBadge})`
+                        : queueViewTab === 'RECENT'
+                          ? `RECENTLY PLAYED (${recentTracks.length})`
+                          : `SAVED OFFLINE (${offlineTracks.length})`}
+                    </h2>
+                    <p className="text-xs text-[var(--rk-text-muted)]">
+                      {queueViewTab === 'OFFLINE'
+                        ? 'Full audio stored locally in IndexedDB · Plays offline paused'
+                        : queueViewTab === 'RECENT'
+                          ? 'Cached locally · Tap any track to load paused'
+                          : queueSearch.trim()
+                            ? `${filteredQueueItems.length} smart matches · Tap to load paused`
+                            : `${upcomingCount} queued tracks loaded · Selecting loads paused`}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1 rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] p-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setQueueViewTab('UP_NEXT')}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold tracking-wider transition-colors ${
+                        queueViewTab === 'UP_NEXT'
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                      }`}
+                    >
+                      QUEUE
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueViewTab('RECENT')}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold tracking-wider transition-colors ${
+                        queueViewTab === 'RECENT'
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                      }`}
+                    >
+                      RECENT
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setQueueViewTab('OFFLINE')}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-bold tracking-wider transition-colors ${
+                        queueViewTab === 'OFFLINE'
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                      }`}
+                    >
+                      OFFLINE ({offlineTracks.length})
+                    </button>
+                  </div>
+                </div>
+
+                {queueViewTab === 'UP_NEXT' && (
+                  <div className="space-y-2">
+                    <form
+                      onSubmit={handleRemoteQueueSearch}
+                      className="flex items-center gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={queueSearch}
+                        onChange={(e) => setQueueSearch(e.target.value)}
+                        placeholder="SMART SEARCH (90S, SAD, ARTIST)..."
+                        aria-label="Smart keyword search queue or full song library"
+                        className="rk-btn w-full border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] px-3.5 py-2 text-xs text-[var(--rk-text)] placeholder:text-[var(--rk-text-muted)] focus:border-[var(--rk-border-strong)] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={isSearchingRemote}
+                        className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] px-4 py-2 text-xs font-bold text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] whitespace-nowrap shrink-0"
+                      >
+                        {isSearchingRemote ? '...' : 'FIND'}
+                      </button>
+                    </form>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {SMART_KEYWORD_CHIPS.map((chip) => (
+                        <button
+                          key={chip}
+                          type="button"
+                          onClick={() => handleSelectSmartChip(chip)}
+                          className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/75 px-2.5 py-0.5 text-[10px] font-semibold text-[var(--rk-text-muted)] hover:border-[var(--rk-accent)] hover:text-[var(--rk-text)]"
+                        >
+                          #{chip}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Independent Scrollable List */}
+              <div
+                ref={queueScrollRef}
+                onScroll={handleQueueScroll}
+                className="mt-3 min-h-0 flex-1 divide-y divide-[var(--rk-border)] overflow-y-auto pr-2 pb-4 rk-queue-scroll"
+              >
+                {queueViewTab === 'OFFLINE' ? (
+                  offlineTracks.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-[var(--rk-text-muted)]">
+                      Tap SAVE OFFLINE on any playing song to store full audio locally for offline playback.
+                    </div>
+                  ) : (
+                    offlineTracks.map((entry, idx) => (
+                      <div
+                        key={entry.track.id}
+                        className="flex items-center justify-between gap-2 px-2 py-2.5 transition-colors hover:bg-[var(--rk-surface-alt)]"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleLoadRecentTrack(entry.track)}
+                          className="flex min-w-0 flex-1 items-center gap-3 text-left"
+                        >
+                          <span className="w-8 shrink-0 text-right font-mono text-xs tabular-nums text-[var(--rk-text-muted)]">
+                            {(idx + 1).toString().padStart(2, '0')}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-semibold text-[var(--rk-text)]">
+                              {entry.track.title}
+                            </div>
+                            <div className="truncate text-xs text-[var(--rk-text-muted)]">
+                              {entry.track.artist} · {formatMegabytes(entry.sizeBytes)}
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveOfflineSaved(entry.track.id)}
+                          className="rk-btn border border-[var(--rk-border)] px-2.5 py-1 text-[10px] font-bold text-[var(--rk-text-muted)] hover:border-[var(--rk-border-strong)] hover:text-[var(--rk-text)] shrink-0"
+                        >
+                          REMOVE
+                        </button>
+                      </div>
+                    ))
+                  )
+                ) : queueViewTab === 'RECENT' ? (
+                  recentTracks.length === 0 ? (
+                    <div className="py-10 text-center text-xs text-[var(--rk-text-muted)]">
+                      Tracks you play are automatically cached here for quick cueing.
+                    </div>
+                  ) : (
+                    recentTracks.map((entry, idx) => (
+                      <button
+                        key={`${entry.track.id}-${idx}`}
+                        type="button"
+                        onClick={() => handleLoadRecentTrack(entry.track)}
+                        className="flex w-full items-center justify-between gap-3 px-2 py-3 text-left transition-colors hover:bg-[var(--rk-surface-alt)]"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <span className="w-9 shrink-0 text-right font-mono text-xs tabular-nums text-[var(--rk-text-muted)]">
+                            {(idx + 1).toString().padStart(2, '0')}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-semibold text-[var(--rk-text)]">
+                              {entry.track.title}
+                            </div>
+                            <div className="truncate text-xs text-[var(--rk-text-muted)]">
+                              {entry.track.artist}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-xs tabular-nums text-[var(--rk-text-muted)] shrink-0">
+                          {formatDuration(entry.track.durationSec)}
+                        </span>
+                      </button>
+                    ))
+                  )
+                ) : filteredQueueItems.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-[var(--rk-text-muted)]">
+                    {queueSearch
+                      ? `No loaded tracks match "${queueSearch}". Press FIND for smart library search.`
+                      : 'Loading curated tracks...'}
+                  </div>
+                ) : (
+                  <>
+                    {filteredQueueItems.map(({ track, actualIndex }, i) => (
+                      <button
+                        key={`${track.id}-${actualIndex}`}
+                        type="button"
+                        onClick={() => cueTrackPausedAtIndex(actualIndex)}
+                        className="flex w-full items-center justify-between gap-3 px-2 py-3 text-left transition-colors hover:bg-[var(--rk-surface-alt)]"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <span className="w-9 shrink-0 text-right font-mono text-xs tabular-nums text-[var(--rk-text-muted)]">
+                            {(i + 1).toString().padStart(2, '0')}
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-sm font-semibold text-[var(--rk-text)]">
+                              {track.title}
+                            </div>
+                            <div className="truncate text-xs text-[var(--rk-text-muted)]">
+                              {track.artist}
+                            </div>
+                          </div>
+                        </div>
+                        <span className="font-mono text-xs tabular-nums text-[var(--rk-text-muted)] shrink-0">
+                          {playbackMode === 'MAIN LINE'
+                            ? `${track.mainLineDurationSec}s hook`
+                            : formatDuration(track.durationSec)}
+                        </span>
+                      </button>
+                    ))}
+
+                    {hasMoreTracks && !queueSearch.trim() && (
+                      <div className="py-4 text-center">
+                        <button
+                          type="button"
+                          onClick={() => void loadMoreTracks()}
+                          disabled={isLoadingMore}
+                          className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] px-4 py-2 text-xs font-semibold text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] disabled:opacity-50"
+                        >
+                          {isLoadingMore
+                            ? 'LOADING MORE SONGS...'
+                            : 'LOAD MORE SONGS'}
+                        </button>
+                      </div>
+                    )}
+
+                    <div ref={queueSentinelRef} aria-hidden="true" className="h-3 w-full shrink-0" />
+                  </>
+                )}
+              </div>
+            </section>
+          </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* Theme, Daily Mixes, Cache Manager, Smart Gestures & Player Activation Settings Modal */}
+      <ThemeSettingsModal
+        isOpen={settingsOpen}
+        currentTheme={theme}
+        playerActivated={playerActivated}
+        hasPreparedQueue={playlist.length > 0}
+        smartGesturesEnabled={smartGesturesEnabled}
+        customColors={customThemeColors}
+        dailyMixes={dailyMixes}
+        cachedSession={cachedSession}
+        recentTracksCount={recentTracks.length}
+        offlineTracks={offlineTracks}
+        currentTrack={currentTrack}
+        savingOfflineIds={savingOfflineIds}
+        gaplessEnabled={gaplessEnabled}
+        normalizationEnabled={normalizationEnabled}
+        hiResEnabled={hiResEnabled}
+        eqPreset={eqPreset}
+        customEqBands={customEqBands}
+        smartSearchQuery={queueSearch}
+        isSearchingRemote={isSearchingRemote}
+        smartSearchChips={SMART_KEYWORD_CHIPS}
+        smartSearchStatus={smartSearchStatus}
+        onTogglePlayer={handleTogglePlayerActivation}
+        onToggleSmartGestures={(next) => setSmartGesturesEnabled(next)}
+        onToggleGapless={handleGaplessToggle}
+        onToggleNormalization={handleNormalizationToggle}
+        onToggleHiRes={handleHiResToggle}
+        onSelectEqPreset={(preset) => setEqPreset(preset)}
+        onChangeCustomEqBand={handleCustomEqBandChange}
+        onResetCustomEq={() => setCustomEqBands([0, 0, 0, 0])}
+        onChangeSmartSearchQuery={(q) => setQueueSearch(q)}
+        onRunSmartSearch={(q) => void executeRemoteSmartSearch(q)}
+        onLaunchDailyMix={handleLaunchDailyMix}
+        onResumeCachedSession={handleResumeCachedSession}
+        onClearOfflineCache={handleClearOfflineCache}
+        onToggleOfflineSave={(t) => void handleToggleOfflineSave(t)}
+        onLoadOfflineTrack={handleLoadOfflineFromSettings}
+        onRemoveOfflineTrack={(id) => void handleRemoveOfflineSaved(id)}
+        onSelectTheme={(newTheme) => {
+          setTheme(newTheme);
+        }}
+        onChangeCustomColors={(next) => {
+          setCustomThemeColors(next);
+          saveCustomThemeColors(next);
+        }}
+        onResetCustomColors={() => {
+          setCustomThemeColors(DEFAULT_CUSTOM_THEME);
+          saveCustomThemeColors(DEFAULT_CUSTOM_THEME);
+        }}
+        designSettings={designSettings}
+        dynamicAccentHex={dynamicAccentHex}
+        onUpdateDesignSettings={(next) => setDesignSettings(next)}
+        onResetDesignSettings={() => setDesignSettings(DEFAULT_DESIGN_SETTINGS)}
+        onClose={() => setSettingsOpen(false)}
+      />
+    </div>
+  );
+}
+
+export default App;

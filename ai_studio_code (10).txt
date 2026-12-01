@@ -1,0 +1,503 @@
+import {
+  CachedSession,
+  CustomThemeColors,
+  DesignSettings,
+  EqBands,
+  EqPreset,
+  LyricsData,
+  OfflineSavedTrack,
+  RecentTrackEntry,
+  StreamTrack,
+} from '../types/dj';
+
+const SESSION_CACHE_KEY = 'rk07_cached_session_v1';
+const RECENT_TRACKS_KEY = 'rk07_recent_tracks_v1';
+const LYRICS_CACHE_KEY = 'rk07_lyrics_cache_v1';
+const EQ_PREF_KEY = 'rk07_eq_preset_v1';
+const CUSTOM_EQ_KEY = 'rk07_custom_eq_bands_v1';
+const CUSTOM_THEME_KEY = 'rk07_custom_theme_v1';
+const AUDIO_PREFS_KEY = 'rk07_audio_engine_prefs_v1';
+const DESIGN_SETTINGS_KEY = 'rk07_design_settings_v1';
+
+const OFFLINE_DB_NAME = 'rk07_offline_audio_v1';
+const OFFLINE_STORE_NAME = 'tracks';
+const objectUrlCache = new Map<string, string>();
+
+export const DEFAULT_DESIGN_SETTINGS: DesignSettings = {
+  modernBlurEnabled: true,
+  startButtonGlowEnabled: true,
+  fluidAnimationsEnabled: true,
+  dynamicAccentEnabled: false,
+  typographyPreset: 'studio',
+  typographyScale: 'standard',
+  interactiveWaveformEnabled: true,
+  waveformStyle: 'bars',
+  adaptiveGlowEnabled: true,
+  adaptiveGlowIntensity: 'balanced',
+  adaptiveGlowSpread: 'ambient',
+  ambientTransitionsEnabled: true,
+  ambientTransitionStyle: 'aurora',
+  ambientTransitionSpeed: 'smooth',
+};
+
+export function loadDesignSettings(): DesignSettings {
+  try {
+    const raw = window.localStorage.getItem(DESIGN_SETTINGS_KEY);
+    if (!raw) return DEFAULT_DESIGN_SETTINGS;
+    const p = JSON.parse(raw) as Partial<DesignSettings>;
+    return {
+      modernBlurEnabled: p.modernBlurEnabled ?? DEFAULT_DESIGN_SETTINGS.modernBlurEnabled,
+      startButtonGlowEnabled:
+        p.startButtonGlowEnabled ?? DEFAULT_DESIGN_SETTINGS.startButtonGlowEnabled,
+      fluidAnimationsEnabled:
+        p.fluidAnimationsEnabled ?? DEFAULT_DESIGN_SETTINGS.fluidAnimationsEnabled,
+      dynamicAccentEnabled:
+        p.dynamicAccentEnabled ?? DEFAULT_DESIGN_SETTINGS.dynamicAccentEnabled,
+      typographyPreset:
+        p.typographyPreset === 'modern' ||
+        p.typographyPreset === 'editorial' ||
+        p.typographyPreset === 'mono' ||
+        p.typographyPreset === 'studio'
+          ? p.typographyPreset
+          : DEFAULT_DESIGN_SETTINGS.typographyPreset,
+      typographyScale:
+        p.typographyScale === 'compact' ||
+        p.typographyScale === 'large' ||
+        p.typographyScale === 'standard'
+          ? p.typographyScale
+          : DEFAULT_DESIGN_SETTINGS.typographyScale,
+      interactiveWaveformEnabled:
+        p.interactiveWaveformEnabled ??
+        DEFAULT_DESIGN_SETTINGS.interactiveWaveformEnabled,
+      waveformStyle:
+        p.waveformStyle === 'mirror' ||
+        p.waveformStyle === 'pulse' ||
+        p.waveformStyle === 'bars'
+          ? p.waveformStyle
+          : DEFAULT_DESIGN_SETTINGS.waveformStyle,
+      adaptiveGlowEnabled:
+        p.adaptiveGlowEnabled ?? DEFAULT_DESIGN_SETTINGS.adaptiveGlowEnabled,
+      adaptiveGlowIntensity:
+        p.adaptiveGlowIntensity === 'soft' ||
+        p.adaptiveGlowIntensity === 'radiant' ||
+        p.adaptiveGlowIntensity === 'balanced'
+          ? p.adaptiveGlowIntensity
+          : DEFAULT_DESIGN_SETTINGS.adaptiveGlowIntensity,
+      adaptiveGlowSpread:
+        p.adaptiveGlowSpread === 'tight' ||
+        p.adaptiveGlowSpread === 'halo' ||
+        p.adaptiveGlowSpread === 'ambient'
+          ? p.adaptiveGlowSpread
+          : DEFAULT_DESIGN_SETTINGS.adaptiveGlowSpread,
+      ambientTransitionsEnabled:
+        p.ambientTransitionsEnabled ??
+        DEFAULT_DESIGN_SETTINGS.ambientTransitionsEnabled,
+      ambientTransitionStyle:
+        p.ambientTransitionStyle === 'horizon' ||
+        p.ambientTransitionStyle === 'pulse' ||
+        p.ambientTransitionStyle === 'aurora'
+          ? p.ambientTransitionStyle
+          : DEFAULT_DESIGN_SETTINGS.ambientTransitionStyle,
+      ambientTransitionSpeed:
+        p.ambientTransitionSpeed === 'brisk' ||
+        p.ambientTransitionSpeed === 'cinematic' ||
+        p.ambientTransitionSpeed === 'smooth'
+          ? p.ambientTransitionSpeed
+          : DEFAULT_DESIGN_SETTINGS.ambientTransitionSpeed,
+    };
+  } catch {
+    return DEFAULT_DESIGN_SETTINGS;
+  }
+}
+
+export function saveDesignSettings(settings: DesignSettings): void {
+  try {
+    window.localStorage.setItem(DESIGN_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export interface AudioEnginePrefs {
+  gaplessEnabled: boolean;
+  normalizationEnabled: boolean;
+  hiResEnabled: boolean;
+}
+
+export function loadAudioEnginePrefs(): AudioEnginePrefs {
+  try {
+    const raw = window.localStorage.getItem(AUDIO_PREFS_KEY);
+    if (!raw) {
+      return { gaplessEnabled: true, normalizationEnabled: true, hiResEnabled: true };
+    }
+    const parsed = JSON.parse(raw) as Partial<AudioEnginePrefs>;
+    return {
+      gaplessEnabled: parsed.gaplessEnabled ?? true,
+      normalizationEnabled: parsed.normalizationEnabled ?? true,
+      hiResEnabled: parsed.hiResEnabled ?? true,
+    };
+  } catch {
+    return { gaplessEnabled: true, normalizationEnabled: true, hiResEnabled: true };
+  }
+}
+
+export function saveAudioEnginePrefs(prefs: AudioEnginePrefs): void {
+  try {
+    window.localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export const DEFAULT_CUSTOM_THEME: CustomThemeColors = {
+  bg: '#111622',
+  surface: '#192133',
+  accent: '#e07a5f',
+  text: '#f5f1eb',
+};
+
+export function saveCachedSession(session: CachedSession): void {
+  try {
+    if (session.playlist.length === 0) return;
+    const trimmed: CachedSession = {
+      ...session,
+      playlist: session.playlist.slice(0, 150),
+      updatedAt: new Date().toISOString(),
+    };
+    window.localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadCachedSession(): CachedSession | null {
+  try {
+    const raw = window.localStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedSession>;
+    if (!Array.isArray(parsed.playlist) || parsed.playlist.length === 0) {
+      return null;
+    }
+    return {
+      languages: parsed.languages ?? [],
+      moods: parsed.moods ?? [],
+      artists: parsed.artists ?? [],
+      skipArtistsMode: Boolean(parsed.skipArtistsMode),
+      playbackMode: parsed.playbackMode === 'FULL TRACK' ? 'FULL TRACK' : 'MAIN LINE',
+      currentIndex:
+        typeof parsed.currentIndex === 'number' &&
+        parsed.currentIndex >= 0 &&
+        parsed.currentIndex < parsed.playlist.length
+          ? parsed.currentIndex
+          : 0,
+      playlist: parsed.playlist,
+      updatedAt: parsed.updatedAt ?? new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearCachedSession(): void {
+  try {
+    window.localStorage.removeItem(SESSION_CACHE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function recordRecentTrack(track: StreamTrack): RecentTrackEntry[] {
+  const existing = loadRecentTracks();
+  const nextEntry: RecentTrackEntry = {
+    track,
+    playedAt: new Date().toISOString(),
+  };
+  const updated = [
+    nextEntry,
+    ...existing.filter((item) => item.track.id !== track.id),
+  ].slice(0, 40);
+
+  try {
+    window.localStorage.setItem(RECENT_TRACKS_KEY, JSON.stringify(updated));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return updated;
+}
+
+export function loadRecentTracks(): RecentTrackEntry[] {
+  try {
+    const raw = window.localStorage.getItem(RECENT_TRACKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is RecentTrackEntry =>
+        Boolean(item && item.track && typeof item.track.id === 'string')
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function clearRecentTracks(): void {
+  try {
+    window.localStorage.removeItem(RECENT_TRACKS_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function saveEqPresetPreference(preset: EqPreset): void {
+  try {
+    window.localStorage.setItem(EQ_PREF_KEY, preset);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadEqPresetPreference(): EqPreset {
+  try {
+    const raw = window.localStorage.getItem(EQ_PREF_KEY);
+    if (
+      raw === 'Flat' ||
+      raw === 'Bass Boost' ||
+      raw === 'Vocal Clarity' ||
+      raw === 'Acoustic' ||
+      raw === 'Custom'
+    ) {
+      return raw;
+    }
+    return 'Flat';
+  } catch {
+    return 'Flat';
+  }
+}
+
+export function saveCustomEqBands(bands: EqBands): void {
+  try {
+    window.localStorage.setItem(CUSTOM_EQ_KEY, JSON.stringify(bands));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadCustomEqBands(): EqBands {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_EQ_KEY);
+    if (!raw) return [2, 0, 2, 1.5];
+    const parsed = JSON.parse(raw);
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 4 &&
+      parsed.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      return [parsed[0], parsed[1], parsed[2], parsed[3]];
+    }
+    return [2, 0, 2, 1.5];
+  } catch {
+    return [2, 0, 2, 1.5];
+  }
+}
+
+export function saveCustomThemeColors(colors: CustomThemeColors): void {
+  try {
+    window.localStorage.setItem(CUSTOM_THEME_KEY, JSON.stringify(colors));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function loadCustomThemeColors(): CustomThemeColors {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_THEME_KEY);
+    if (!raw) return DEFAULT_CUSTOM_THEME;
+    const parsed = JSON.parse(raw) as Partial<CustomThemeColors>;
+    return {
+      bg: typeof parsed.bg === 'string' ? parsed.bg : DEFAULT_CUSTOM_THEME.bg,
+      surface:
+        typeof parsed.surface === 'string'
+          ? parsed.surface
+          : DEFAULT_CUSTOM_THEME.surface,
+      accent:
+        typeof parsed.accent === 'string'
+          ? parsed.accent
+          : DEFAULT_CUSTOM_THEME.accent,
+      text:
+        typeof parsed.text === 'string'
+          ? parsed.text
+          : DEFAULT_CUSTOM_THEME.text,
+    };
+  } catch {
+    return DEFAULT_CUSTOM_THEME;
+  }
+}
+
+export function loadCachedLyrics(trackId: string): LyricsData | null {
+  try {
+    const raw = window.localStorage.getItem(LYRICS_CACHE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, LyricsData>;
+    return map[trackId] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedLyrics(data: LyricsData): void {
+  try {
+    const raw = window.localStorage.getItem(LYRICS_CACHE_KEY);
+    const map: Record<string, LyricsData> = raw ? JSON.parse(raw) : {};
+    map[data.trackId] = data;
+    const keys = Object.keys(map);
+    if (keys.length > 60) {
+      for (const oldKey of keys.slice(0, keys.length - 60)) {
+        delete map[oldKey];
+      }
+    }
+    window.localStorage.setItem(LYRICS_CACHE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+// ============================================================================
+// IndexedDB Offline Song Saving (Audio Blobs + Metadata)
+// ============================================================================
+
+interface StoredOfflineRecord {
+  id: string;
+  track: StreamTrack;
+  blob: Blob;
+  savedAt: string;
+  sizeBytes: number;
+}
+
+function openOfflineDb(): Promise<IDBDatabase | null> {
+  if (typeof window === 'undefined' || !window.indexedDB) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    try {
+      const req = window.indexedDB.open(OFFLINE_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(OFFLINE_STORE_NAME)) {
+          db.createObjectStore(OFFLINE_STORE_NAME, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+export async function saveTrackOffline(
+  track: StreamTrack
+): Promise<OfflineSavedTrack | null> {
+  try {
+    const response = await fetch(track.streamUrl);
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    if (!blob || blob.size === 0) return null;
+
+    const db = await openOfflineDb();
+    if (!db) return null;
+
+    const record: StoredOfflineRecord = {
+      id: track.id,
+      track,
+      blob,
+      savedAt: new Date().toISOString(),
+      sizeBytes: blob.size,
+    };
+
+    const ok = await new Promise<boolean>((resolve) => {
+      const tx = db.transaction(OFFLINE_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(OFFLINE_STORE_NAME);
+      store.put(record);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    });
+
+    if (!ok) return null;
+
+    const existingUrl = objectUrlCache.get(track.id);
+    if (existingUrl) URL.revokeObjectURL(existingUrl);
+    objectUrlCache.set(track.id, URL.createObjectURL(blob));
+
+    return {
+      track,
+      savedAt: record.savedAt,
+      sizeBytes: record.sizeBytes,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function removeOfflineTrack(trackId: string): Promise<void> {
+  const cachedUrl = objectUrlCache.get(trackId);
+  if (cachedUrl) {
+    URL.revokeObjectURL(cachedUrl);
+    objectUrlCache.delete(trackId);
+  }
+  const db = await openOfflineDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const tx = db.transaction(OFFLINE_STORE_NAME, 'readwrite');
+    tx.objectStore(OFFLINE_STORE_NAME).delete(trackId);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => resolve();
+  });
+}
+
+export async function loadOfflineSavedTracks(): Promise<OfflineSavedTrack[]> {
+  const db = await openOfflineDb();
+  if (!db) return [];
+
+  return new Promise((resolve) => {
+    const tx = db.transaction(OFFLINE_STORE_NAME, 'readonly');
+    const req = tx.objectStore(OFFLINE_STORE_NAME).getAll();
+    req.onsuccess = () => {
+      const items = (req.result ?? []) as StoredOfflineRecord[];
+      items.sort((a, b) => (b.savedAt > a.savedAt ? 1 : -1));
+      resolve(
+        items.map((item) => ({
+          track: item.track,
+          savedAt: item.savedAt,
+          sizeBytes: item.sizeBytes,
+        }))
+      );
+    };
+    req.onerror = () => resolve([]);
+  });
+}
+
+export async function getOfflineAudioObjectUrl(
+  trackId: string
+): Promise<string | null> {
+  const cached = objectUrlCache.get(trackId);
+  if (cached) return cached;
+
+  const db = await openOfflineDb();
+  if (!db) return null;
+
+  return new Promise((resolve) => {
+    const tx = db.transaction(OFFLINE_STORE_NAME, 'readonly');
+    const req = tx.objectStore(OFFLINE_STORE_NAME).get(trackId);
+    req.onsuccess = () => {
+      const rec = req.result as StoredOfflineRecord | undefined;
+      if (rec?.blob) {
+        const url = URL.createObjectURL(rec.blob);
+        objectUrlCache.set(trackId, url);
+        resolve(url);
+      } else {
+        resolve(null);
+      }
+    };
+    req.onerror = () => resolve(null);
+  });
+}

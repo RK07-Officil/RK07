@@ -1,0 +1,338 @@
+import { useEffect, useRef, useState } from 'react';
+import { realAudioPlayer } from '../audio/realAudioPlayer';
+import { EqPreset, PlaybackMode, WaveformVisualizerStyle } from '../types/dj';
+
+interface ClassicWaveformBarProps {
+  waveformBars: number[];
+  currentTime: number;
+  duration: number;
+  hookStartSec: number;
+  mainLineDurationSec: number;
+  playbackMode: PlaybackMode;
+  isPlaying: boolean;
+  eqPreset?: EqPreset;
+  interactiveEnabled?: boolean;
+  visualizerStyle?: WaveformVisualizerStyle;
+  onSeek: (seconds: number) => void;
+}
+
+function formatClock(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+export function ClassicWaveformBar({
+  waveformBars,
+  currentTime,
+  duration,
+  hookStartSec,
+  mainLineDurationSec,
+  playbackMode,
+  isPlaying,
+  eqPreset = 'Flat',
+  interactiveEnabled = true,
+  visualizerStyle = 'bars',
+  onSeek,
+}: ClassicWaveformBarProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [liveBars, setLiveBars] = useState<number[]>(waveformBars);
+  const smoothedRef = useRef<number[]>(waveformBars);
+  const [hoverRatio, setHoverRatio] = useState<number | null>(null);
+  const isDraggingRef = useRef(false);
+
+  // Sync baseline when track changes
+  useEffect(() => {
+    smoothedRef.current = [...waveformBars];
+    setLiveBars(waveformBars);
+  }, [waveformBars]);
+
+  // Live Web Audio FFT + beat-synced vibrating animation while playing
+  useEffect(() => {
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    if (!interactiveEnabled || !isPlaying || prefersReducedMotion) {
+      smoothedRef.current = [...waveformBars];
+      setLiveBars(waveformBars);
+      return;
+    }
+
+    let rafId = 0;
+    const startMs = performance.now();
+
+    const animate = (now: number) => {
+      const t = (now - startMs) / 1000;
+      const beatHz = 122 / 60;
+      const bassKick = Math.pow(0.5 + 0.5 * Math.sin(t * beatHz * Math.PI * 2), 2.8);
+      const subGroove = 0.5 + 0.5 * Math.cos(t * beatHz * Math.PI);
+      const fftBands = realAudioPlayer.getRealtimeFrequencyBands(waveformBars.length);
+
+      const next = waveformBars.map((base, idx) => {
+        const pos = idx / Math.max(1, waveformBars.length - 1);
+        const isLowBand = pos < 0.34;
+        const isMidBand = pos >= 0.34 && pos < 0.72;
+
+        let eqBias = 1;
+        if (eqPreset === 'Bass Boost') {
+          eqBias = isLowBand ? 1.24 : isMidBand ? 0.94 : 1.06;
+        } else if (eqPreset === 'Vocal Clarity') {
+          eqBias = isLowBand ? 0.85 : isMidBand ? 1.22 : 1.12;
+        } else if (eqPreset === 'Acoustic') {
+          eqBias = isLowBand ? 1.08 : isMidBand ? 1.1 : 1.18;
+        }
+
+        let target: number;
+        if (fftBands) {
+          // Real live Web Audio FFT energy combined with track shape contour
+          const fftVal = fftBands[idx] ?? 0;
+          target = Math.max(
+            0.14,
+            Math.min(1, (fftVal * 0.78 + base * 0.34) * eqBias)
+          );
+        } else {
+          const wave = 0.5 + 0.5 * Math.sin(idx * 0.45 - t * 10.2);
+          const harmonic = 0.5 + 0.5 * Math.cos(idx * 0.85 + t * 14.5);
+          const bassWeight = isLowBand ? bassKick * 0.48 : bassKick * 0.24;
+          target = Math.max(
+            0.16,
+            Math.min(
+              1,
+              (base * (0.58 + wave * 0.42 + subGroove * 0.14) +
+                bassWeight +
+                harmonic * 0.14) *
+                eqBias
+            )
+          );
+        }
+
+        const prev = smoothedRef.current[idx] ?? base;
+        const eased = prev + (target - prev) * 0.38;
+        smoothedRef.current[idx] = eased;
+        return eased;
+      });
+
+      setLiveBars(next);
+      rafId = requestAnimationFrame(animate);
+    };
+
+    rafId = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(rafId);
+  }, [interactiveEnabled, isPlaying, waveformBars, eqPreset]);
+
+  const safeDuration = Math.max(1, duration);
+  const progressRatio = Math.max(0, Math.min(1, currentTime / safeDuration));
+  const hookStartRatio = Math.max(0, Math.min(1, hookStartSec / safeDuration));
+  const hookEndRatio = Math.max(
+    hookStartRatio,
+    Math.min(1, (hookStartSec + mainLineDurationSec) / safeDuration)
+  );
+
+  const computeRatioFromClientX = (clientX: number): number | null => {
+    const el = containerRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return null;
+    return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  };
+
+  const handlePointerSeek = (clientX: number) => {
+    const ratio = computeRatioFromClientX(clientX);
+    if (ratio !== null) {
+      onSeek(ratio * safeDuration);
+    }
+  };
+
+  return (
+    <div className="w-full select-none">
+      {!interactiveEnabled ? (
+        /* Clean static minimal progress bar when Interactive Waveform Visualizer is toggled OFF */
+        <div
+          ref={containerRef}
+          role="slider"
+          tabIndex={0}
+          aria-label="Audio progress seek bar"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(safeDuration)}
+          aria-valuenow={Math.round(currentTime)}
+          onClick={(e) => handlePointerSeek(e.clientX)}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight') onSeek(Math.min(safeDuration, currentTime + 5));
+            if (e.key === 'ArrowLeft') onSeek(Math.max(0, currentTime - 5));
+          }}
+          className="rk-btn relative flex h-4 w-full cursor-pointer items-center overflow-hidden border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]"
+        >
+          {playbackMode === 'MAIN LINE' && (
+            <div
+              aria-hidden="true"
+              style={{
+                left: `${hookStartRatio * 100}%`,
+                width: `${Math.max(2, (hookEndRatio - hookStartRatio) * 100)}%`,
+                backgroundColor: 'var(--rk-wave-hook)',
+              }}
+              className="absolute inset-y-0 opacity-45"
+            />
+          )}
+          <div
+            style={{
+              width: `${progressRatio * 100}%`,
+              backgroundColor: 'var(--rk-wave-active)',
+            }}
+            className="relative z-10 h-full transition-[width] duration-75"
+          />
+        </div>
+      ) : (
+        /* Dynamic Beat- & Music-Reactive Interactive Waveform Visualizer */
+        <div
+          ref={containerRef}
+          role="slider"
+          tabIndex={0}
+          aria-label="Interactive music-reactive audio waveform seek bar"
+          aria-valuemin={0}
+          aria-valuemax={Math.round(safeDuration)}
+          aria-valuenow={Math.round(currentTime)}
+          onPointerDown={(e) => {
+            isDraggingRef.current = true;
+            handlePointerSeek(e.clientX);
+          }}
+          onPointerMove={(e) => {
+            const ratio = computeRatioFromClientX(e.clientX);
+            setHoverRatio(ratio);
+            if (isDraggingRef.current && ratio !== null) {
+              onSeek(ratio * safeDuration);
+            }
+          }}
+          onPointerUp={() => {
+            isDraggingRef.current = false;
+          }}
+          onPointerLeave={() => {
+            isDraggingRef.current = false;
+            setHoverRatio(null);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowRight') onSeek(Math.min(safeDuration, currentTime + 5));
+            if (e.key === 'ArrowLeft') onSeek(Math.max(0, currentTime - 5));
+          }}
+          className={`rk-btn rk-glow-frame relative flex h-16 w-full cursor-pointer items-center gap-[3px] border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] px-4 py-2.5 transition-all hover:border-[var(--rk-border-strong)] ${
+            isPlaying ? 'shadow-[0_0_24px_-12px_var(--rk-accent)]' : ''
+          }`}
+        >
+          {liveBars.map((barHeight, idx) => {
+            const barPos = (idx + 0.5) / liveBars.length;
+            const isPlayed = barPos <= progressRatio;
+            const isHovered = hoverRatio !== null && barPos <= hoverRatio;
+            const isInsideHook =
+              playbackMode === 'MAIN LINE' &&
+              barPos >= hookStartRatio &&
+              barPos <= hookEndRatio;
+
+            const barColor = isPlayed
+              ? 'var(--rk-wave-active)'
+              : isHovered
+                ? 'var(--rk-text-muted)'
+                : isInsideHook
+                  ? 'var(--rk-wave-hook)'
+                  : 'var(--rk-wave-idle)';
+
+            if (visualizerStyle === 'pulse') {
+              return (
+                <div
+                  key={idx}
+                  className="flex h-full flex-1 flex-col items-center justify-end"
+                >
+                  <div
+                    style={{
+                      height: `${Math.round(barHeight * 100)}%`,
+                      backgroundColor: barColor,
+                    }}
+                    className="w-full rounded-t-full opacity-90"
+                  />
+                </div>
+              );
+            }
+
+            if (visualizerStyle === 'mirror') {
+              const halfPct = Math.round(barHeight * 48);
+              return (
+                <div
+                  key={idx}
+                  className="flex h-full flex-1 flex-col items-center justify-center gap-[2px]"
+                >
+                  <div
+                    style={{
+                      height: `${halfPct}%`,
+                      backgroundColor: barColor,
+                    }}
+                    className="w-full rounded-full"
+                  />
+                  <div
+                    style={{
+                      height: `${Math.max(8, Math.round(halfPct * 0.72))}%`,
+                      backgroundColor: barColor,
+                    }}
+                    className="w-full rounded-full opacity-60"
+                  />
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={idx}
+                className="flex h-full flex-1 items-center justify-center"
+              >
+                <div
+                  style={{
+                    height: `${Math.round(barHeight * 100)}%`,
+                    backgroundColor: barColor,
+                  }}
+                  className="w-full rounded-full"
+                />
+              </div>
+            );
+          })}
+
+          {/* Hover scrub timestamp badge */}
+          {hoverRatio !== null && (
+            <div
+              aria-hidden="true"
+              style={{ left: `${Math.min(92, Math.max(8, hoverRatio * 100))}%` }}
+              className="pointer-events-none absolute -top-6 -translate-x-1/2 rounded-md border border-[var(--rk-border-strong)] bg-[var(--rk-surface)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-[var(--rk-text)] shadow-sm"
+            >
+              {formatClock(hoverRatio * safeDuration)}
+            </div>
+          )}
+
+          {/* Crisp vertical playhead */}
+          <div
+            aria-hidden="true"
+            style={{
+              left: `${progressRatio * 100}%`,
+              backgroundColor: 'var(--rk-accent)',
+            }}
+            className="pointer-events-none absolute top-2 bottom-2 w-[2px] rounded-full"
+          />
+        </div>
+      )}
+
+      {/* Elapsed & Total Time Row */}
+      <div className="mt-2.5 flex items-center justify-between text-xs font-mono tabular-nums text-[var(--rk-text-muted)]">
+        <span className="font-semibold text-[var(--rk-text)]">
+          {formatClock(currentTime)}
+        </span>
+        <span className="font-sans text-[11px] font-medium">
+          {playbackMode === 'MAIN LINE'
+            ? `Main Line Hook Loop (${formatClock(hookStartSec)} – ${formatClock(
+                Math.min(safeDuration, hookStartSec + mainLineDurationSec)
+              )})`
+            : 'Full Track Playback'}
+        </span>
+        <span className="font-semibold text-[var(--rk-text)]">
+          {formatClock(safeDuration)}
+        </span>
+      </div>
+    </div>
+  );
+}

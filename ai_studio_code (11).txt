@@ -1,0 +1,364 @@
+import { loadCachedLyrics, saveCachedLyrics } from './cacheManager';
+import { LyricLine, LyricsData, StreamTrack } from '../types/dj';
+
+const LRCLIB_BASE = 'https://lrclib.net/api';
+const lyricsCache = new Map<string, LyricsData>();
+
+interface LrcLibItem {
+  id: number;
+  trackName?: string;
+  artistName?: string;
+  duration?: number;
+  instrumental?: boolean;
+  plainLyrics?: string | null;
+  syncedLyrics?: string | null;
+}
+
+function cleanTrackTitle(raw: string): string {
+  return raw
+    .replace(/\(From\s+[^)]+\)/gi, '')
+    .replace(/\(Feat\.?[^)]+\)/gi, '')
+    .replace(/\(featuring[^)]+\)/gi, '')
+    .replace(/\[[^\]]+\]/g, '')
+    .replace(/\([^)]*remix[^)]*\)/gi, '')
+    .replace(/\([^)]*version[^)]*\)/gi, '')
+    .replace(/\s+-\s+(single|remaster(ed)?|radio edit|remix).*$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function cleanPrimaryArtist(raw: string): string {
+  const first = raw.split(/[,&]|feat\.|ft\./i)[0] ?? raw;
+  return first.trim();
+}
+
+function normalizeLyricText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/\(.*?\)|\[.*?\]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isFillerVocalLine(norm: string): boolean {
+  if (norm.length < 5) return true;
+  return /^(ooh+|aah+|hmm+|la+(\s+la+)*|na+(\s+na+)*|oh+(\s+oh+)*|hey+|yeah+|music|instrumental)$/i.test(
+    norm
+  );
+}
+
+/**
+ * Analyzes time-stamped synced lyrics to locate the primary vocal hook/chorus
+ * (title refrain or repeated chorus phrase with dense contiguous vocals) so
+ * 'MAIN LINE' never lands on an instrumental intro or mid-song interlude.
+ */
+export function detectPrimaryVocalHook(
+  synced: LyricLine[],
+  trackTitle: string,
+  durationSec: number
+): { hookStartSec: number; mainLineDurationSec: number } | undefined {
+  if (synced.length < 3 || durationSec < 40) return undefined;
+
+  const cleanTitle = normalizeLyricText(cleanTrackTitle(trackTitle));
+  const titleWords = cleanTitle
+    .split(' ')
+    .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'from', 'song'].includes(w));
+
+  const counts = new Map<string, number>();
+  for (const line of synced) {
+    const norm = normalizeLyricText(line.text);
+    if (!isFillerVocalLine(norm)) {
+      counts.set(norm, (counts.get(norm) ?? 0) + 1);
+    }
+  }
+
+  let bestIdx = -1;
+  let bestScore = -Infinity;
+
+  const minHookTime = durationSec > 90 ? Math.max(14, durationSec * 0.1) : 4;
+  const maxHookTime = Math.max(minHookTime + 10, durationSec - 18);
+
+  for (let i = 0; i < synced.length; i++) {
+    const line = synced[i];
+    if (line.timeSec < minHookTime || line.timeSec > maxHookTime) continue;
+
+    const norm = normalizeLyricText(line.text);
+    if (isFillerVocalLine(norm)) continue;
+
+    const nextLine = synced[i + 1];
+    const immediateGap = nextLine ? nextLine.timeSec - line.timeSec : 99;
+    if (immediateGap > 7.5) continue; // Skip right before an instrumental gap
+
+    let denseLines = 1;
+    let prevT = line.timeSec;
+    for (let j = i + 1; j < synced.length; j++) {
+      const gap = synced[j].timeSec - prevT;
+      if (gap > 7.5 || synced[j].timeSec - line.timeSec > 23) break;
+      denseLines += 1;
+      prevT = synced[j].timeSec;
+    }
+
+    if (denseLines < 2) continue;
+
+    let score = denseLines * 6;
+    const repeatCount = counts.get(norm) ?? 1;
+    if (repeatCount >= 2) {
+      score += 42 + Math.min(3, repeatCount - 1) * 6;
+    }
+
+    if (cleanTitle && norm.includes(cleanTitle)) {
+      score += 36;
+    } else if (titleWords.length > 0) {
+      const wordHits = titleWords.filter((w) => norm.includes(w)).length;
+      if (wordHits >= Math.min(2, titleWords.length)) {
+        score += 24;
+      }
+    }
+
+    // Prefer Chorus 1 window (15%–48% of track duration) over late-song reprises
+    const ratio = line.timeSec / durationSec;
+    if (ratio >= 0.14 && ratio <= 0.48) {
+      score += 18;
+    } else if (ratio > 0.58) {
+      score -= 14;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+
+  if (bestIdx === -1) return undefined;
+
+  const hookStartSec = Math.max(0, Number((synced[bestIdx].timeSec - 0.25).toFixed(2)));
+  let stanzaEnd = synced[bestIdx].timeSec + 4;
+  let prevT = synced[bestIdx].timeSec;
+
+  for (let j = bestIdx + 1; j < synced.length; j++) {
+    const gap = synced[j].timeSec - prevT;
+    const elapsed = synced[j].timeSec - hookStartSec;
+    if (gap > 7.0 || elapsed > 24) break;
+    stanzaEnd = synced[j].timeSec + 3.5;
+    prevT = synced[j].timeSec;
+  }
+
+  const maxAllowed = Math.max(12, durationSec - hookStartSec - 0.5);
+  const mainLineDurationSec = Math.round(
+    Math.min(24, Math.min(maxAllowed, Math.max(15, stanzaEnd - hookStartSec)))
+  );
+
+  return {
+    hookStartSec: Math.round(hookStartSec),
+    mainLineDurationSec,
+  };
+}
+
+export function parseLrcSyncedLyrics(lrc: string): LyricLine[] {
+  const lines: LyricLine[] = [];
+  const rawLines = lrc.split(/\r?\n/);
+  const tagRegex = /\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?\]/g;
+
+  for (const rawLine of rawLines) {
+    const timestamps: number[] = [];
+    let match: RegExpExecArray | null;
+    tagRegex.lastIndex = 0;
+
+    while ((match = tagRegex.exec(rawLine)) !== null) {
+      const min = Number(match[1]);
+      const sec = Number(match[2]);
+      const fracRaw = match[3] ?? '0';
+      const frac =
+        fracRaw.length === 3
+          ? Number(fracRaw) / 1000
+          : fracRaw.length === 2
+            ? Number(fracRaw) / 100
+            : Number(fracRaw) / 10;
+      timestamps.push(min * 60 + sec + frac);
+    }
+
+    const text = rawLine.replace(tagRegex, '').trim();
+    if (!text) continue;
+
+    for (const timeSec of timestamps) {
+      lines.push({ timeSec, text });
+    }
+  }
+
+  lines.sort((a, b) => a.timeSec - b.timeSec);
+  return lines;
+}
+
+function buildResult(track: StreamTrack, item: LrcLibItem | null): LyricsData {
+  if (!item) {
+    return {
+      trackId: track.id,
+      synced: [],
+      plain: [],
+      isSynced: false,
+      instrumental: false,
+      sourceLabel: 'Unavailable',
+    };
+  }
+
+  if (item.instrumental) {
+    return {
+      trackId: track.id,
+      synced: [],
+      plain: [],
+      isSynced: false,
+      instrumental: true,
+      sourceLabel: 'Instrumental',
+    };
+  }
+
+  const synced = item.syncedLyrics ? parseLrcSyncedLyrics(item.syncedLyrics) : [];
+  const plain = item.plainLyrics
+    ? item.plainLyrics
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+    : [];
+
+  const hookRefinement =
+    synced.length > 0
+      ? detectPrimaryVocalHook(
+          synced,
+          track.title,
+          item.duration || track.durationSec
+        )
+      : undefined;
+
+  return {
+    trackId: track.id,
+    synced,
+    plain,
+    isSynced: synced.length > 0,
+    instrumental: false,
+    sourceLabel: synced.length > 0 ? 'Synced' : plain.length > 0 ? 'Lyrics' : 'Unavailable',
+    hookRefinement,
+  };
+}
+
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 4500): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    if (!res.ok) return null;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function pickBestLrcCandidate(
+  candidates: LrcLibItem[],
+  titleClean: string,
+  artistClean: string,
+  durationSec: number
+): LrcLibItem {
+  const targetTitle = normalizeLyricText(titleClean);
+  const targetArtist = normalizeLyricText(artistClean);
+
+  let best = candidates[0];
+  let bestScore = -Infinity;
+
+  for (const c of candidates) {
+    let score = 0;
+    if (c.syncedLyrics && c.syncedLyrics.trim().length > 20) score += 50;
+    else if (c.plainLyrics && c.plainLyrics.trim().length > 20) score += 15;
+
+    const candTitle = normalizeLyricText(c.trackName || '');
+    const candArtist = normalizeLyricText(c.artistName || '');
+    if (targetTitle && candTitle === targetTitle) score += 30;
+    else if (targetTitle && candTitle.includes(targetTitle)) score += 18;
+
+    if (targetArtist && candArtist.includes(targetArtist)) score += 28;
+
+    if (durationSec > 45 && typeof c.duration === 'number' && c.duration > 0) {
+      const diff = Math.abs(c.duration - durationSec);
+      if (diff <= 5) score += 36;
+      else if (diff <= 14) score += 20;
+      else if (diff <= 30) score += 5;
+      else score -= 28;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+
+  return best;
+}
+
+export async function fetchLyricsForTrack(track: StreamTrack): Promise<LyricsData> {
+  const cached = lyricsCache.get(track.id);
+  if (cached) return cached;
+
+  const offlineCached = loadCachedLyrics(track.id);
+  if (offlineCached) {
+    if (!offlineCached.hookRefinement && offlineCached.synced.length > 0) {
+      offlineCached.hookRefinement = detectPrimaryVocalHook(
+        offlineCached.synced,
+        track.title,
+        track.durationSec
+      );
+    }
+    lyricsCache.set(track.id, offlineCached);
+    return offlineCached;
+  }
+
+  const titleClean = cleanTrackTitle(track.title) || track.title;
+  const artistClean = cleanPrimaryArtist(track.artist) || track.artist;
+
+  const searchQuery = `${titleClean} ${artistClean}`.trim();
+  const candidates = await fetchJsonWithTimeout<LrcLibItem[]>(
+    `${LRCLIB_BASE}/search?q=${encodeURIComponent(searchQuery)}`
+  );
+
+  if (Array.isArray(candidates) && candidates.length > 0) {
+    const bestSynced = pickBestLrcCandidate(
+      candidates,
+      titleClean,
+      artistClean,
+      track.durationSec
+    );
+
+    const result = buildResult(track, bestSynced);
+    if (result.synced.length > 0 || result.plain.length > 0 || result.instrumental) {
+      lyricsCache.set(track.id, result);
+      saveCachedLyrics(result);
+      return result;
+    }
+  }
+
+  if (titleClean !== searchQuery && titleClean.length >= 3) {
+    const titleCandidates = await fetchJsonWithTimeout<LrcLibItem[]>(
+      `${LRCLIB_BASE}/search?track_name=${encodeURIComponent(titleClean)}`
+    );
+    if (Array.isArray(titleCandidates) && titleCandidates.length > 0) {
+      const best = pickBestLrcCandidate(
+        titleCandidates,
+        titleClean,
+        artistClean,
+        track.durationSec
+      );
+
+      const result = buildResult(track, best);
+      lyricsCache.set(track.id, result);
+      if (result.synced.length > 0 || result.plain.length > 0 || result.instrumental) {
+        saveCachedLyrics(result);
+      }
+      return result;
+    }
+  }
+
+  const emptyResult = buildResult(track, null);
+  lyricsCache.set(track.id, emptyResult);
+  return emptyResult;
+}

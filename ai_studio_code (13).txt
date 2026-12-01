@@ -1,0 +1,1050 @@
+import { getOfflineAudioObjectUrl } from './cacheManager';
+import { EqBands, EqPreset, PlaybackMode, StreamTrack } from '../types/dj';
+
+export interface PlayerTimeUpdate {
+  currentTime: number;
+  duration: number;
+  isBuffering: boolean;
+}
+
+const EQ_PRESET_GAINS_DB: Record<Exclude<EqPreset, 'Custom'>, EqBands> = {
+  Flat: [0, 0, 0, 0],
+  'Bass Boost': [7.0, 3.0, -1.0, 1.5],
+  'Vocal Clarity': [-3.0, -1.0, 4.5, 3.0],
+  Acoustic: [2.5, 1.8, 1.5, 3.5],
+};
+
+interface DeckSlot {
+  kind: 'cors' | 'native';
+  slot: 0 | 1;
+}
+
+/**
+ * High-Quality Gapless Dual-Deck Audio Engine:
+ * - Strict Manual Playback on initial cue (`cueTrackPaused` NEVER auto-plays).
+ * - Smart Crossfade & Automatic Gapless Continuation on `NEXT TRACK` and natural EOF.
+ * - Routes CORS/Offline streams (`/api/music/stream`, `blob:`, `ITUNES`) through a live 4-band
+ *   customisable Web Audio EQ, Hi-Res Mastering Air/Limiter stage, and automatic
+ *   per-song Smart Volume Leveler (zero extra settings required).
+ */
+class RealGaplessAudioPlayer {
+  private corsDecks: [HTMLAudioElement, HTMLAudioElement];
+  private nativeDecks: [HTMLAudioElement, HTMLAudioElement];
+  private activeDeck: DeckSlot = { kind: 'cors', slot: 0 };
+
+  private audioCtx: AudioContext | null = null;
+  private eqFilters: BiquadFilterNode[] = [];
+  private hiResAirFilter: BiquadFilterNode | null = null;
+  private limiterNode: DynamicsCompressorNode | null = null;
+  private levelerGain: GainNode | null = null;
+  private analyserNode: AnalyserNode | null = null;
+  private eqMasterGain: GainNode | null = null;
+  private eqPreset: EqPreset = 'Flat';
+  private customEqBands: EqBands = [2, 0, 2, 1.5];
+  private hiResEnabled = true;
+  private normalizationEnabled = true;
+
+  // Smart Volume Leveler / Audio Normalization per-track calibrated loudness memory
+  private trackLevelGainMap = new Map<string, number>();
+  private levelerBuffer: Float32Array<ArrayBuffer> | null = null;
+  private freqBuffer: Uint8Array<ArrayBuffer> | null = null;
+  private levelerLastSampleMs = 0;
+
+  private preloadedTrackId: string | null = null;
+  private preloadedTrack: StreamTrack | null = null;
+  private preloadedDeck: DeckSlot | null = null;
+
+  private volume = 0.85;
+  private gaplessEnabled = true;
+  private currentTrack: StreamTrack | null = null;
+  private playbackMode: PlaybackMode = 'MAIN LINE';
+  private isPlaying = false;
+  private shouldMaintainPlayback = false;
+  private consecutiveErrors = 0;
+  private transitionFiredForTrackId: string | null = null;
+  private lookaheadTimer: number | null = null;
+  private fadeRafMap = new Map<HTMLAudioElement, number>();
+  private sleepFadeTimer: number | null = null;
+  private pendingPreloadTimer: number | null = null;
+  private pendingAutoSkipTimer: number | null = null;
+
+  private onTimeUpdateCb: ((state: PlayerTimeUpdate) => void) | null = null;
+  private onTrackEndCb: (() => void) | null = null;
+  private onPlayStateCb: ((playing: boolean) => void) | null = null;
+  private onErrorCb: ((msg: string) => void) | null = null;
+
+  constructor() {
+    const c0 = new Audio();
+    const c1 = new Audio();
+    c0.crossOrigin = 'anonymous';
+    c1.crossOrigin = 'anonymous';
+    c0.preload = 'auto';
+    c1.preload = 'auto';
+    this.corsDecks = [c0, c1];
+
+    const n0 = new Audio();
+    const n1 = new Audio();
+    n0.preload = 'auto';
+    n1.preload = 'auto';
+    this.nativeDecks = [n0, n1];
+
+    this.attachListeners('cors', 0);
+    this.attachListeners('cors', 1);
+    this.attachListeners('native', 0);
+    this.attachListeners('native', 1);
+    this.startLookaheadLoop();
+  }
+
+  private getDeck(slot: DeckSlot): HTMLAudioElement {
+    return slot.kind === 'cors' ? this.corsDecks[slot.slot] : this.nativeDecks[slot.slot];
+  }
+
+  private isSameSlot(a: DeckSlot, b: DeckSlot): boolean {
+    return a.kind === b.kind && a.slot === b.slot;
+  }
+
+  private ensureAudioGraph(): void {
+    if (this.audioCtx) {
+      if (this.audioCtx.state === 'suspended') {
+        void this.audioCtx.resume().catch(() => {});
+      }
+      return;
+    }
+
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    try {
+      const ctx = new AudioCtx({ latencyHint: 'playback' });
+      const lowShelf = ctx.createBiquadFilter();
+      lowShelf.type = 'lowshelf';
+      lowShelf.frequency.value = 85;
+
+      const lowMid = ctx.createBiquadFilter();
+      lowMid.type = 'peaking';
+      lowMid.frequency.value = 250;
+      lowMid.Q.value = 1.0;
+
+      const vocalMid = ctx.createBiquadFilter();
+      vocalMid.type = 'peaking';
+      vocalMid.frequency.value = 1800;
+      vocalMid.Q.value = 1.1;
+
+      const highShelf = ctx.createBiquadFilter();
+      highShelf.type = 'highshelf';
+      highShelf.frequency.value = 6500;
+
+      // Hi-Res Air Harmonic Shelf (10.5 kHz clarity boost when Hi-Res Audio is active)
+      const hiResAir = ctx.createBiquadFilter();
+      hiResAir.type = 'highshelf';
+      hiResAir.frequency.value = 10500;
+      hiResAir.gain.value = this.hiResEnabled ? 2.0 : 0;
+
+      // Automatic Smart Volume Leveler Gain Stage
+      const levelerGain = ctx.createGain();
+      levelerGain.gain.value = 1.0;
+
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.78;
+      this.levelerBuffer = new Float32Array(new ArrayBuffer(analyser.fftSize * 4));
+      this.freqBuffer = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+
+      // Gentle studio mastering limiter to prevent clipping with Bass Boost / Custom EQ
+      const limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = this.hiResEnabled ? -2.5 : -0.5;
+      limiter.knee.value = 6;
+      limiter.ratio.value = this.hiResEnabled ? 3.2 : 2.0;
+      limiter.attack.value = 0.004;
+      limiter.release.value = 0.14;
+
+      const masterGain = ctx.createGain();
+      masterGain.gain.value = 1.0;
+
+      lowShelf.connect(lowMid);
+      lowMid.connect(vocalMid);
+      vocalMid.connect(highShelf);
+      highShelf.connect(hiResAir);
+      hiResAir.connect(analyser);
+      analyser.connect(levelerGain);
+      levelerGain.connect(limiter);
+      limiter.connect(masterGain);
+      masterGain.connect(ctx.destination);
+
+      for (const el of this.corsDecks) {
+        const src = ctx.createMediaElementSource(el);
+        src.connect(lowShelf);
+      }
+
+      this.audioCtx = ctx;
+      this.eqFilters = [lowShelf, lowMid, vocalMid, highShelf];
+      this.hiResAirFilter = hiResAir;
+      this.levelerGain = levelerGain;
+      this.analyserNode = analyser;
+      this.limiterNode = limiter;
+      this.eqMasterGain = masterGain;
+      this.applyEqToFilters();
+      this.applyHiResToGraph();
+    } catch {
+      // Fallback safely if WebAudio context is unavailable
+    }
+  }
+
+  private applyEqToFilters(): void {
+    if (!this.audioCtx || this.eqFilters.length !== 4) return;
+    const gains =
+      this.eqPreset === 'Custom'
+        ? this.customEqBands
+        : EQ_PRESET_GAINS_DB[this.eqPreset];
+    const now = this.audioCtx.currentTime;
+    this.eqFilters.forEach((filter, idx) => {
+      filter.gain.setTargetAtTime(gains[idx] ?? 0, now, 0.04);
+    });
+  }
+
+  private applyHiResToGraph(): void {
+    if (!this.audioCtx) return;
+    const now = this.audioCtx.currentTime;
+    if (this.hiResAirFilter) {
+      this.hiResAirFilter.gain.setTargetAtTime(
+        this.hiResEnabled ? 2.0 : 0,
+        now,
+        0.05
+      );
+    }
+    if (this.limiterNode) {
+      this.limiterNode.threshold.setTargetAtTime(
+        this.hiResEnabled ? -2.5 : -0.5,
+        now,
+        0.05
+      );
+      this.limiterNode.ratio.setTargetAtTime(
+        this.hiResEnabled ? 3.2 : 2.0,
+        now,
+        0.05
+      );
+    }
+  }
+
+  public setEqPreset(preset: EqPreset): void {
+    this.eqPreset = preset;
+    this.applyEqToFilters();
+  }
+
+  public getEqPreset(): EqPreset {
+    return this.eqPreset;
+  }
+
+  public setCustomEqBands(bands: EqBands): void {
+    this.customEqBands = [
+      Math.max(-9, Math.min(9, bands[0])),
+      Math.max(-9, Math.min(9, bands[1])),
+      Math.max(-9, Math.min(9, bands[2])),
+      Math.max(-9, Math.min(9, bands[3])),
+    ];
+    if (this.eqPreset === 'Custom') {
+      this.applyEqToFilters();
+    }
+  }
+
+  public getCustomEqBands(): EqBands {
+    return [...this.customEqBands] as EqBands;
+  }
+
+  public setHiResEnabled(enabled: boolean): void {
+    this.hiResEnabled = enabled;
+    this.applyHiResToGraph();
+  }
+
+  public getHiResEnabled(): boolean {
+    return this.hiResEnabled;
+  }
+
+  public setNormalizationEnabled(enabled: boolean): void {
+    this.normalizationEnabled = enabled;
+    if (!this.audioCtx || !this.levelerGain) return;
+    if (!enabled) {
+      this.levelerGain.gain.setTargetAtTime(1.0, this.audioCtx.currentTime, 0.08);
+    } else if (this.currentTrack) {
+      this.applyInitialLevelerForTrack(this.currentTrack.id);
+    }
+  }
+
+  public getNormalizationEnabled(): boolean {
+    return this.normalizationEnabled;
+  }
+
+  /**
+   * Samples real-time Web Audio frequency energy bucketed into `bandCount` normalized values (0..1).
+   * Returns null when idle or when Web Audio analyser is unavailable.
+   */
+  public getRealtimeFrequencyBands(bandCount = 64): number[] | null {
+    if (!this.isPlaying || !this.analyserNode || !this.freqBuffer) {
+      return null;
+    }
+    this.analyserNode.getByteFrequencyData(this.freqBuffer);
+    const usableBins = Math.min(this.freqBuffer.length, Math.floor(this.freqBuffer.length * 0.68));
+    if (usableBins < bandCount) return null;
+
+    const out: number[] = new Array(bandCount);
+    let totalEnergy = 0;
+    for (let i = 0; i < bandCount; i++) {
+      const start = Math.floor((i / bandCount) * usableBins);
+      const end = Math.max(start + 1, Math.floor(((i + 1) / bandCount) * usableBins));
+      let sum = 0;
+      for (let j = start; j < end; j++) {
+        sum += this.freqBuffer[j];
+      }
+      const avg = sum / ((end - start) * 255);
+      totalEnergy += avg;
+      out[i] = avg;
+    }
+    return totalEnergy > 0.02 ? out : null;
+  }
+
+  private updateSmartVolumeLeveler(): void {
+    if (
+      !this.normalizationEnabled ||
+      !this.isPlaying ||
+      !this.currentTrack ||
+      !this.audioCtx ||
+      !this.levelerGain ||
+      !this.analyserNode ||
+      !this.levelerBuffer
+    ) {
+      return;
+    }
+    const nowMs = performance.now();
+    if (nowMs - this.levelerLastSampleMs < 240) return;
+    this.levelerLastSampleMs = nowMs;
+
+    this.analyserNode.getFloatTimeDomainData(this.levelerBuffer);
+    let sumSq = 0;
+    for (let i = 0; i < this.levelerBuffer.length; i++) {
+      const s = this.levelerBuffer[i];
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / this.levelerBuffer.length);
+    // Ignore digital silence or fades so quiet tails don't spike gain
+    if (rms < 0.015) return;
+
+    const targetRms = 0.165;
+    const idealGain = Math.max(0.62, Math.min(1.38, targetRms / rms));
+    const prevTrackGain = this.trackLevelGainMap.get(this.currentTrack.id) ?? 1.0;
+    const blended = prevTrackGain * 0.84 + idealGain * 0.16;
+    this.trackLevelGainMap.set(this.currentTrack.id, blended);
+
+    this.levelerGain.gain.setTargetAtTime(
+      blended,
+      this.audioCtx.currentTime,
+      1.15
+    );
+  }
+
+  private applyInitialLevelerForTrack(trackId: string): void {
+    if (!this.audioCtx || !this.levelerGain) return;
+    const targetGain = this.normalizationEnabled
+      ? this.trackLevelGainMap.get(trackId) ?? 1.0
+      : 1.0;
+    this.levelerGain.gain.setTargetAtTime(
+      targetGain,
+      this.audioCtx.currentTime,
+      0.18
+    );
+  }
+
+  private cancelFade(el: HTMLAudioElement): void {
+    const raf = this.fadeRafMap.get(el);
+    if (raf !== undefined) {
+      cancelAnimationFrame(raf);
+      this.fadeRafMap.delete(el);
+    }
+  }
+
+  private cancelSleepFade(): void {
+    if (this.sleepFadeTimer !== null) {
+      window.clearInterval(this.sleepFadeTimer);
+      this.sleepFadeTimer = null;
+    }
+  }
+
+  private rampVolume(
+    el: HTMLAudioElement,
+    from: number,
+    to: number,
+    durationMs: number,
+    onDone?: () => void
+  ): void {
+    this.cancelFade(el);
+    if (durationMs <= 0) {
+      el.volume = Math.max(0, Math.min(1, to));
+      onDone?.();
+      return;
+    }
+
+    const start = performance.now();
+    el.volume = Math.max(0, Math.min(1, from));
+
+    const step = (now: number) => {
+      const progress = Math.min(1, (now - start) / durationMs);
+      const eased = 0.5 - 0.5 * Math.cos(progress * Math.PI);
+      const val = from + (to - from) * eased;
+      el.volume = Math.max(0, Math.min(1, val));
+
+      if (progress < 1) {
+        const id = requestAnimationFrame(step);
+        this.fadeRafMap.set(el, id);
+      } else {
+        this.fadeRafMap.delete(el);
+        onDone?.();
+      }
+    };
+
+    const id = requestAnimationFrame(step);
+    this.fadeRafMap.set(el, id);
+  }
+
+  private startLookaheadLoop(): void {
+    if (this.lookaheadTimer !== null) {
+      window.clearInterval(this.lookaheadTimer);
+    }
+    this.lookaheadTimer = window.setInterval(() => {
+      if (!this.isPlaying || !this.currentTrack) return;
+      this.updateSmartVolumeLeveler();
+
+      const el = this.getDeck(this.activeDeck);
+      if (el.paused) return;
+
+      const dur =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? el.duration
+          : this.currentTrack.durationSec;
+
+      if (this.playbackMode === 'MAIN LINE') {
+        const hookStart = Math.min(
+          this.currentTrack.hookStartSec,
+          Math.max(0, dur - 8)
+        );
+        const hookEnd = Math.min(
+          dur - 0.35,
+          hookStart + this.currentTrack.mainLineDurationSec
+        );
+        if (el.currentTime >= hookEnd) {
+          el.currentTime = hookStart;
+        }
+      } else if (this.playbackMode === 'FULL TRACK' && dur > 3.0) {
+        const preloadedReady =
+          this.preloadedDeck !== null &&
+          this.getDeck(this.preloadedDeck).readyState >= 2;
+        // Smart Crossfade triggers a smooth ~0.95s overlap blend when pre-buffered
+        const leadTime = this.gaplessEnabled
+          ? preloadedReady
+            ? 0.95
+            : 0.28
+          : 0.08;
+        if (
+          el.currentTime >= dur - leadTime &&
+          this.transitionFiredForTrackId !== this.currentTrack.id
+        ) {
+          this.transitionFiredForTrackId = this.currentTrack.id;
+          this.onTrackEndCb?.();
+        }
+      }
+    }, 40);
+  }
+
+  private attachListeners(kind: 'cors' | 'native', slot: 0 | 1): void {
+    const el = kind === 'cors' ? this.corsDecks[slot] : this.nativeDecks[slot];
+    const deckId: DeckSlot = { kind, slot };
+
+    el.addEventListener('timeupdate', () => {
+      if (!this.isSameSlot(this.activeDeck, deckId) || !this.currentTrack) return;
+      const dur =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? el.duration
+          : this.currentTrack.durationSec;
+
+      this.onTimeUpdateCb?.({
+        currentTime: el.currentTime,
+        duration: dur,
+        isBuffering: el.readyState < 3 && !el.paused,
+      });
+    });
+
+    el.addEventListener('ended', () => {
+      if (!this.isSameSlot(this.activeDeck, deckId) || !this.currentTrack) return;
+      if (this.playbackMode === 'MAIN LINE' && (this.isPlaying || this.shouldMaintainPlayback)) {
+        el.currentTime = this.currentTrack.hookStartSec;
+        el.play().catch(() => {});
+        return;
+      }
+      if (this.transitionFiredForTrackId !== this.currentTrack.id) {
+        this.transitionFiredForTrackId = this.currentTrack.id;
+        this.onTrackEndCb?.();
+      }
+    });
+
+    el.addEventListener('waiting', () => {
+      if (!this.isSameSlot(this.activeDeck, deckId)) return;
+      this.onTimeUpdateCb?.({
+        currentTime: el.currentTime,
+        duration: el.duration || this.currentTrack?.durationSec || 0,
+        isBuffering: true,
+      });
+    });
+
+    el.addEventListener('playing', () => {
+      if (!this.isSameSlot(this.activeDeck, deckId)) return;
+      this.consecutiveErrors = 0;
+      this.shouldMaintainPlayback = true;
+      this.isPlaying = true;
+      this.onPlayStateCb?.(true);
+      this.onTimeUpdateCb?.({
+        currentTime: el.currentTime,
+        duration: el.duration || this.currentTrack?.durationSec || 0,
+        isBuffering: false,
+      });
+    });
+
+    el.addEventListener('pause', () => {
+      if (!this.isSameSlot(this.activeDeck, deckId)) return;
+      const dur =
+        Number.isFinite(el.duration) && el.duration > 0
+          ? el.duration
+          : this.currentTrack?.durationSec ?? 0;
+      const nearTrackBoundary =
+        this.playbackMode === 'FULL TRACK' &&
+        dur > 2 &&
+        el.currentTime >= dur - 0.65;
+      if (!el.ended && !nearTrackBoundary) {
+        this.isPlaying = false;
+        this.onPlayStateCb?.(false);
+      }
+    });
+
+    el.addEventListener('error', () => {
+      if (!this.isSameSlot(this.activeDeck, deckId) || !this.currentTrack) return;
+      if (
+        this.shouldMaintainPlayback &&
+        this.consecutiveErrors < 3 &&
+        this.transitionFiredForTrackId !== this.currentTrack.id
+      ) {
+        this.consecutiveErrors += 1;
+        this.transitionFiredForTrackId = this.currentTrack.id;
+        if (this.pendingAutoSkipTimer !== null) {
+          window.clearTimeout(this.pendingAutoSkipTimer);
+        }
+        this.pendingAutoSkipTimer = window.setTimeout(() => {
+          this.pendingAutoSkipTimer = null;
+          if (this.shouldMaintainPlayback) {
+            this.onTrackEndCb?.();
+          }
+        }, 120);
+        return;
+      }
+
+      this.shouldMaintainPlayback = false;
+      this.isPlaying = false;
+      this.onPlayStateCb?.(false);
+      this.onErrorCb?.('Unable to buffer stream. Tap NEXT TRACK or try another song.');
+    });
+  }
+
+  public setCallbacks(cbs: {
+    onTimeUpdate?: (state: PlayerTimeUpdate) => void;
+    onTrackEnd?: () => void;
+    onPlayStateChange?: (playing: boolean) => void;
+    onError?: (msg: string) => void;
+  }): void {
+    this.onTimeUpdateCb = cbs.onTimeUpdate ?? null;
+    this.onTrackEndCb = cbs.onTrackEnd ?? null;
+    this.onPlayStateCb = cbs.onPlayStateChange ?? null;
+    this.onErrorCb = cbs.onError ?? null;
+  }
+
+  public setGaplessEnabled(enabled: boolean): void {
+    this.gaplessEnabled = enabled;
+  }
+
+  public getGaplessEnabled(): boolean {
+    return this.gaplessEnabled;
+  }
+
+  private usesCorsEqDeck(track: StreamTrack): boolean {
+    return (
+      track.streamUrl.startsWith('/api/music/stream') ||
+      track.streamUrl.startsWith('blob:') ||
+      track.source === 'ITUNES'
+    );
+  }
+
+  private pickSlotForTrack(track: StreamTrack, avoidActive: boolean): DeckSlot {
+    const kind: 'cors' | 'native' = this.usesCorsEqDeck(track) ? 'cors' : 'native';
+    let slot: 0 | 1 = 0;
+    if (avoidActive && this.activeDeck.kind === kind) {
+      slot = this.activeDeck.slot === 0 ? 1 : 0;
+    }
+    return { kind, slot };
+  }
+
+  private seekStandbyToModeCue(standby: HTMLAudioElement, track: StreamTrack): void {
+    const startOffset = this.playbackMode === 'MAIN LINE' ? track.hookStartSec : 0;
+    try {
+      const maxSafe = Math.max(0, (standby.duration || track.durationSec) - 5);
+      standby.currentTime = Math.min(startOffset, maxSafe);
+    } catch {
+      // Ignore pre-seek errors if metadata not yet parsed
+    }
+  }
+
+  public preloadNext(track: StreamTrack | null): void {
+    if (!track || this.preloadedTrackId === track.id) return;
+    if (this.currentTrack && this.currentTrack.id === track.id) return;
+
+    const targetSlot = this.pickSlotForTrack(track, true);
+    if (this.isSameSlot(this.activeDeck, targetSlot)) return;
+
+    const standby = this.getDeck(targetSlot);
+
+    // Wait for any active outgoing smart crossfade on standby deck before reassigning src
+    if (this.fadeRafMap.has(standby)) {
+      if (this.pendingPreloadTimer !== null) {
+        window.clearTimeout(this.pendingPreloadTimer);
+      }
+      this.pendingPreloadTimer = window.setTimeout(() => {
+        this.pendingPreloadTimer = null;
+        this.preloadNext(track);
+      }, 950);
+      return;
+    }
+
+    if (this.pendingPreloadTimer !== null) {
+      window.clearTimeout(this.pendingPreloadTimer);
+      this.pendingPreloadTimer = null;
+    }
+
+    this.cancelFade(standby);
+    standby.pause();
+    this.preloadedTrackId = track.id;
+    this.preloadedTrack = track;
+    this.preloadedDeck = targetSlot;
+
+    const assignAndLoad = (resolvedSrc: string) => {
+      if (
+        this.preloadedTrackId !== track.id ||
+        this.isSameSlot(this.activeDeck, targetSlot)
+      ) {
+        return;
+      }
+      standby.src = resolvedSrc;
+      const onReady = () => {
+        standby.removeEventListener('loadedmetadata', onReady);
+        if (
+          this.preloadedTrackId === track.id &&
+          !this.isSameSlot(this.activeDeck, targetSlot)
+        ) {
+          this.seekStandbyToModeCue(standby, track);
+        }
+      };
+      standby.addEventListener('loadedmetadata', onReady);
+      standby.load();
+    };
+
+    void getOfflineAudioObjectUrl(track.id).then((offlineUrl) => {
+      assignAndLoad(offlineUrl ?? track.streamUrl);
+    });
+  }
+
+  private loadTrack(
+    track: StreamTrack,
+    mode: PlaybackMode,
+    nextTrack: StreamTrack | null,
+    shouldAutoPlay: boolean
+  ): void {
+    this.cancelSleepFade();
+    if (this.pendingAutoSkipTimer !== null) {
+      window.clearTimeout(this.pendingAutoSkipTimer);
+      this.pendingAutoSkipTimer = null;
+    }
+    if (this.pendingPreloadTimer !== null) {
+      window.clearTimeout(this.pendingPreloadTimer);
+      this.pendingPreloadTimer = null;
+    }
+    if (this.eqMasterGain && this.audioCtx) {
+      this.eqMasterGain.gain.setTargetAtTime(1.0, this.audioCtx.currentTime, 0.02);
+    }
+
+    this.playbackMode = mode;
+    this.currentTrack = track;
+    this.shouldMaintainPlayback = shouldAutoPlay;
+    this.transitionFiredForTrackId = null;
+
+    if (this.usesCorsEqDeck(track) && shouldAutoPlay) {
+      this.ensureAudioGraph();
+    }
+    this.applyInitialLevelerForTrack(track.id);
+
+    const prevSlot = this.activeDeck;
+    const prevDeck = this.getDeck(prevSlot);
+
+    const canUsePreloaded =
+      this.preloadedTrackId === track.id &&
+      this.preloadedDeck !== null &&
+      Boolean(this.getDeck(this.preloadedDeck).src);
+
+    const targetSlot = canUsePreloaded
+      ? (this.preloadedDeck as DeckSlot)
+      : this.pickSlotForTrack(track, true);
+    const targetDeck = this.getDeck(targetSlot);
+    this.activeDeck = targetSlot;
+
+    const allDecks = [...this.corsDecks, ...this.nativeDecks];
+    const smartFadeMs = this.gaplessEnabled && canUsePreloaded ? 900 : 240;
+
+    if (!shouldAutoPlay) {
+      this.isPlaying = false;
+      this.onPlayStateCb?.(false);
+      for (const d of allDecks) {
+        this.cancelFade(d);
+        d.pause();
+      }
+    } else if (
+      !prevDeck.paused &&
+      this.gaplessEnabled &&
+      !this.isSameSlot(prevSlot, targetSlot)
+    ) {
+      for (const d of allDecks) {
+        if (d !== prevDeck && d !== targetDeck) {
+          this.cancelFade(d);
+          d.pause();
+        }
+      }
+      const outgoingStartVol = prevDeck.volume;
+      this.rampVolume(prevDeck, outgoingStartVol, 0, smartFadeMs, () => {
+        if (!this.isSameSlot(this.activeDeck, prevSlot)) {
+          prevDeck.pause();
+          prevDeck.volume = this.volume;
+        }
+      });
+    } else {
+      for (const d of allDecks) {
+        if (d !== targetDeck) {
+          this.cancelFade(d);
+          d.pause();
+        }
+      }
+    }
+
+    const bindTargetSource = async () => {
+      if (canUsePreloaded) {
+        this.preloadedTrackId = null;
+        this.preloadedTrack = null;
+        this.preloadedDeck = null;
+      } else {
+        this.cancelFade(targetDeck);
+        const offlineUrl = await getOfflineAudioObjectUrl(track.id);
+        if (this.currentTrack?.id !== track.id) return;
+        targetDeck.src = offlineUrl ?? track.streamUrl;
+        targetDeck.load();
+      }
+
+      const getTargetOffset = () => {
+        const liveTrack =
+          this.currentTrack?.id === track.id ? this.currentTrack : track;
+        return this.playbackMode === 'MAIN LINE' ? liveTrack.hookStartSec : 0;
+      };
+      const applyCueSeek = () => {
+        if (this.currentTrack?.id !== track.id) return;
+        const startOffset = getTargetOffset();
+        try {
+          const maxSafe = Math.max(0, (targetDeck.duration || track.durationSec) - 5);
+          const desired = Math.min(startOffset, maxSafe);
+          if (Math.abs(targetDeck.currentTime - desired) > 0.35) {
+            targetDeck.currentTime = desired;
+          }
+        } catch {
+          // Ignore seek error before ready
+        }
+        this.onTimeUpdateCb?.({
+          currentTime: startOffset,
+          duration: targetDeck.duration || track.durationSec,
+          isBuffering: shouldAutoPlay && targetDeck.readyState < 3,
+        });
+      };
+
+      if (targetDeck.readyState >= 1) {
+        applyCueSeek();
+      } else {
+        const onLoaded = () => {
+          targetDeck.removeEventListener('loadedmetadata', onLoaded);
+          applyCueSeek();
+        };
+        targetDeck.addEventListener('loadedmetadata', onLoaded);
+      }
+
+      if (shouldAutoPlay) {
+        this.isPlaying = true;
+        this.onPlayStateCb?.(true);
+        if (this.gaplessEnabled && canUsePreloaded) {
+          this.rampVolume(
+            targetDeck,
+            Math.min(0.1, this.volume),
+            this.volume,
+            Math.min(680, smartFadeMs)
+          );
+        } else {
+          targetDeck.volume = this.volume;
+        }
+        const startPlay = () => {
+          if (this.currentTrack?.id !== track.id || !this.shouldMaintainPlayback) return;
+          targetDeck.play().catch(() => {
+            if (
+              this.currentTrack?.id === track.id &&
+              this.shouldMaintainPlayback &&
+              targetDeck.readyState < 3
+            ) {
+              const onCanPlay = () => {
+                targetDeck.removeEventListener('canplay', onCanPlay);
+                if (this.currentTrack?.id === track.id && this.shouldMaintainPlayback) {
+                  targetDeck.play().catch(() => {
+                    this.shouldMaintainPlayback = false;
+                    this.isPlaying = false;
+                    this.onPlayStateCb?.(false);
+                  });
+                }
+              };
+              targetDeck.addEventListener('canplay', onCanPlay);
+            } else {
+              this.shouldMaintainPlayback = false;
+              this.isPlaying = false;
+              this.onPlayStateCb?.(false);
+            }
+          });
+        };
+        startPlay();
+      } else {
+        targetDeck.volume = this.volume;
+      }
+
+      if (nextTrack && nextTrack.id !== track.id) {
+        this.preloadNext(nextTrack);
+      }
+    };
+
+    void bindTargetSource();
+  }
+
+  public cueTrackPaused(
+    track: StreamTrack,
+    mode: PlaybackMode,
+    nextTrack: StreamTrack | null = null
+  ): void {
+    this.loadTrack(track, mode, nextTrack, false);
+  }
+
+  public advancePlayingTrack(
+    track: StreamTrack,
+    mode: PlaybackMode,
+    nextTrack: StreamTrack | null = null
+  ): void {
+    this.loadTrack(track, mode, nextTrack, true);
+  }
+
+  public togglePlay(): void {
+    this.cancelSleepFade();
+    if (this.pendingAutoSkipTimer !== null) {
+      window.clearTimeout(this.pendingAutoSkipTimer);
+      this.pendingAutoSkipTimer = null;
+    }
+    const el = this.getDeck(this.activeDeck);
+    if (!el.src) return;
+    if (this.activeDeck.kind === 'cors') {
+      this.ensureAudioGraph();
+    }
+    if (el.paused) {
+      this.cancelFade(el);
+      this.shouldMaintainPlayback = true;
+      el.volume = this.volume;
+      if (this.eqMasterGain && this.audioCtx) {
+        this.eqMasterGain.gain.setTargetAtTime(1.0, this.audioCtx.currentTime, 0.02);
+      }
+      el.play().catch(() => {
+        this.shouldMaintainPlayback = false;
+        this.isPlaying = false;
+        this.onPlayStateCb?.(false);
+      });
+    } else {
+      this.cancelFade(el);
+      this.shouldMaintainPlayback = false;
+      el.pause();
+    }
+  }
+
+  public setPlaybackMode(mode: PlaybackMode): void {
+    this.playbackMode = mode;
+    this.transitionFiredForTrackId = null;
+    const el = this.getDeck(this.activeDeck);
+
+    if (this.preloadedTrack && this.preloadedDeck) {
+      const standby = this.getDeck(this.preloadedDeck);
+      if (standby.readyState >= 1) {
+        this.seekStandbyToModeCue(standby, this.preloadedTrack);
+      }
+    }
+
+    if (!this.currentTrack || !el.src) return;
+
+    if (mode === 'MAIN LINE') {
+      const hookStart = this.currentTrack.hookStartSec;
+      const hookEnd = hookStart + this.currentTrack.mainLineDurationSec;
+      if (el.currentTime < hookStart || el.currentTime >= hookEnd) {
+        try {
+          const desired = Math.min(
+            hookStart,
+            Math.max(0, (el.duration || this.currentTrack.durationSec) - 5)
+          );
+          el.currentTime = desired;
+          this.onTimeUpdateCb?.({
+            currentTime: desired,
+            duration: el.duration || this.currentTrack.durationSec,
+            isBuffering: this.isPlaying && el.readyState < 3,
+          });
+        } catch {
+          // Ignore seek errors
+        }
+      }
+    }
+  }
+
+  /**
+   * Refines MAIN LINE loop window when LRCLIB synced vocal chorus coordinates resolve.
+   * Preserves PAUSED state if currently paused; jumps active playback straight into the
+   * vocal hook if currently stranded in an instrumental intro/interlude.
+   */
+  public refineMainLineWindow(
+    trackId: string,
+    hookStartSec: number,
+    mainLineDurationSec: number
+  ): boolean {
+    if (this.preloadedTrack && this.preloadedTrack.id === trackId) {
+      this.preloadedTrack = {
+        ...this.preloadedTrack,
+        hookStartSec,
+        mainLineDurationSec,
+      };
+      if (this.preloadedDeck && this.playbackMode === 'MAIN LINE') {
+        const standby = this.getDeck(this.preloadedDeck);
+        if (standby.readyState >= 1) {
+          this.seekStandbyToModeCue(standby, this.preloadedTrack);
+        }
+      }
+    }
+
+    if (!this.currentTrack || this.currentTrack.id !== trackId) {
+      return false;
+    }
+
+    this.currentTrack = {
+      ...this.currentTrack,
+      hookStartSec,
+      mainLineDurationSec,
+    };
+
+    if (this.playbackMode !== 'MAIN LINE') {
+      return false;
+    }
+
+    const el = this.getDeck(this.activeDeck);
+    if (!el.src) return false;
+
+    const dur =
+      Number.isFinite(el.duration) && el.duration > 0
+        ? el.duration
+        : this.currentTrack.durationSec;
+    const safeHookStart = Math.min(hookStartSec, Math.max(0, dur - 8));
+    const safeHookEnd = Math.min(dur - 0.35, safeHookStart + mainLineDurationSec);
+
+    const outsideVocalWindow =
+      el.currentTime < safeHookStart - 0.75 || el.currentTime >= safeHookEnd;
+
+    if (!this.isPlaying || outsideVocalWindow) {
+      try {
+        if (el.readyState >= 1) {
+          el.currentTime = safeHookStart;
+        }
+      } catch {
+        // Ignore pre-metadata seek error; applyCueSeek handles once ready
+      }
+      this.onTimeUpdateCb?.({
+        currentTime: safeHookStart,
+        duration: dur,
+        isBuffering: this.isPlaying && el.readyState < 3,
+      });
+      return true;
+    }
+
+    return false;
+  }
+
+  public seekTo(seconds: number): void {
+    const el = this.getDeck(this.activeDeck);
+    if (!el.src) return;
+    this.transitionFiredForTrackId = null;
+    try {
+      const dur = el.duration || this.currentTrack?.durationSec || seconds;
+      el.currentTime = Math.max(0, Math.min(dur - 0.5, seconds));
+    } catch {
+      // Ignore seek error
+    }
+  }
+
+  public setVolume(val: number): void {
+    this.volume = Math.max(0, Math.min(1, val));
+    const el = this.getDeck(this.activeDeck);
+    this.cancelFade(el);
+    el.volume = this.volume;
+  }
+
+  /**
+   * Smoothly fades out active audio before halting playback (Sleep Timer expiration).
+   */
+  public fadeOutAndStop(durationMs = 8000, onComplete?: () => void): void {
+    this.cancelSleepFade();
+    const el = this.getDeck(this.activeDeck);
+    if (el.paused || !this.isPlaying) {
+      this.stopAll();
+      onComplete?.();
+      return;
+    }
+
+    const startVol = el.volume;
+    this.rampVolume(el, startVol, 0, durationMs, () => {
+      this.stopAll();
+      el.volume = this.volume;
+      onComplete?.();
+    });
+  }
+
+  public stopAll(): void {
+    this.cancelSleepFade();
+    this.shouldMaintainPlayback = false;
+    if (this.pendingAutoSkipTimer !== null) {
+      window.clearTimeout(this.pendingAutoSkipTimer);
+      this.pendingAutoSkipTimer = null;
+    }
+    if (this.pendingPreloadTimer !== null) {
+      window.clearTimeout(this.pendingPreloadTimer);
+      this.pendingPreloadTimer = null;
+    }
+    for (const d of [...this.corsDecks, ...this.nativeDecks]) {
+      this.cancelFade(d);
+      d.pause();
+    }
+    this.isPlaying = false;
+    this.onPlayStateCb?.(false);
+  }
+}
+
+export const realAudioPlayer = new RealGaplessAudioPlayer();

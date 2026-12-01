@@ -1,0 +1,6 @@
+{
+  "name": "RK07",
+  "description": "Automated party and mood DJ with continuous, non-stop music playback, zero dead air, hook-first Main Line previews, and seamless transitions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

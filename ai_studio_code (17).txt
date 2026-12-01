@@ -1,0 +1,1801 @@
+import { useState } from 'react';
+import {
+  AdaptiveGlowIntensity,
+  AdaptiveGlowSpread,
+  AmbientTransitionSpeed,
+  AmbientTransitionStyle,
+  CachedSession,
+  CustomThemeColors,
+  DailyMix,
+  DesignSettings,
+  EqBands,
+  EqPreset,
+  OfflineSavedTrack,
+  StreamTrack,
+  ThemeMode,
+  TypographyPreset,
+  TypographyScale,
+  WaveformVisualizerStyle,
+} from '../types/dj';
+
+interface ThemeSettingsModalProps {
+  isOpen: boolean;
+  currentTheme: ThemeMode;
+  playerActivated: boolean;
+  hasPreparedQueue: boolean;
+  smartGesturesEnabled: boolean;
+  customColors: CustomThemeColors;
+  // Migrated Daily Mixes & Local Cache Manager
+  dailyMixes: DailyMix[];
+  cachedSession: CachedSession | null;
+  recentTracksCount: number;
+  offlineTracks: OfflineSavedTrack[];
+  currentTrack: StreamTrack | null;
+  savingOfflineIds: string[];
+  // Audio Studio Options managed in Settings
+  gaplessEnabled: boolean;
+  normalizationEnabled: boolean;
+  hiResEnabled: boolean;
+  eqPreset: EqPreset;
+  customEqBands: EqBands;
+  smartSearchQuery: string;
+  isSearchingRemote: boolean;
+  smartSearchChips: string[];
+  smartSearchStatus: string;
+  onTogglePlayer: (next: boolean) => void;
+  onToggleSmartGestures: (next: boolean) => void;
+  onToggleGapless: () => void;
+  onToggleNormalization: () => void;
+  onToggleHiRes: () => void;
+  onSelectEqPreset: (preset: EqPreset) => void;
+  onChangeCustomEqBand: (bandIndex: 0 | 1 | 2 | 3, value: number) => void;
+  onResetCustomEq: () => void;
+  onChangeSmartSearchQuery: (q: string) => void;
+  onRunSmartSearch: (query: string) => void;
+  onLaunchDailyMix: (mix: DailyMix) => void;
+  onResumeCachedSession: () => void;
+  onClearOfflineCache: () => void;
+  onToggleOfflineSave: (track: StreamTrack) => void;
+  onLoadOfflineTrack: (track: StreamTrack) => void;
+  onRemoveOfflineTrack: (trackId: string) => void;
+  onSelectTheme: (theme: ThemeMode) => void;
+  onChangeCustomColors: (colors: CustomThemeColors) => void;
+  onResetCustomColors: () => void;
+  // Dedicated Design Submenu Props
+  designSettings: DesignSettings;
+  dynamicAccentHex: string | null;
+  onUpdateDesignSettings: (next: DesignSettings) => void;
+  onResetDesignSettings: () => void;
+  onClose: () => void;
+}
+
+const THEME_OPTIONS: {
+  id: ThemeMode;
+  title: string;
+  subtitle: string;
+  bgPreview: string;
+  cardPreview: string;
+  accentPreview: string;
+  secondaryPreview: string;
+}[] = [
+  {
+    id: 'dark',
+    title: 'DARK MODE',
+    subtitle:
+      'Sleek obsidian black background (#0A0A0A) with crisp white typography and rounded minimal borders.',
+    bgPreview: '#0A0A0A',
+    cardPreview: '#121318',
+    accentPreview: '#FAFAFA',
+    secondaryPreview: '#42485C',
+  },
+  {
+    id: 'light',
+    title: 'LIGHT MODE',
+    subtitle:
+      'Clean gallery white background (#FAFAFA) with deep charcoal text and airy card elevation.',
+    bgPreview: '#FAFAFA',
+    cardPreview: '#FFFFFF',
+    accentPreview: '#111827',
+    secondaryPreview: '#E5E7EB',
+  },
+  {
+    id: 'casual',
+    title: 'CASUAL MODE (ORGANIC STUDIO)',
+    subtitle:
+      'Warm sand palette (#F4EFEA) with fluid organic shapes, pill-shaped buttons, asymmetrical layout, terracotta & navy accents.',
+    bgPreview: '#F4EFEA',
+    cardPreview: '#FCF9F5',
+    accentPreview: '#C2593F',
+    secondaryPreview: '#1C2541',
+  },
+  {
+    id: 'custom',
+    title: 'CUSTOM THEME',
+    subtitle:
+      'Craft your own studio colour palette with custom background, card surface, accent, and text shades.',
+    bgPreview: '#111622',
+    cardPreview: '#192133',
+    accentPreview: '#E07A5F',
+    secondaryPreview: '#F5F1EB',
+  },
+];
+
+const COLOR_FIELDS: { key: keyof CustomThemeColors; label: string }[] = [
+  { key: 'bg', label: 'Background' },
+  { key: 'surface', label: 'Card Surface' },
+  { key: 'accent', label: 'Accent' },
+  { key: 'text', label: 'Text' },
+];
+
+const MINIMALIST_PALETTE_PRESETS: {
+  id: string;
+  name: string;
+  colors: CustomThemeColors;
+}[] = [
+  {
+    id: 'obsidian-dusk',
+    name: 'Obsidian Dusk',
+    colors: { bg: '#0c0f17', surface: '#151a27', accent: '#e07a5f', text: '#f5f1eb' },
+  },
+  {
+    id: 'alabaster-mist',
+    name: 'Alabaster Mist',
+    colors: { bg: '#f6f5f2', surface: '#ffffff', accent: '#2563eb', text: '#141821' },
+  },
+  {
+    id: 'sage-linen',
+    name: 'Sage Linen',
+    colors: { bg: '#eef2ec', surface: '#f9fbf8', accent: '#3d6b52', text: '#1d2b23' },
+  },
+  {
+    id: 'amber-vinyl',
+    name: 'Amber Vinyl',
+    colors: { bg: '#15110e', surface: '#211b16', accent: '#f59e0b', text: '#f9f3eb' },
+  },
+];
+
+const EQ_PRESET_OPTIONS: { id: EqPreset; detail: string }[] = [
+  { id: 'Flat', detail: 'Studio reference' },
+  { id: 'Bass Boost', detail: 'Sub-bass punch' },
+  { id: 'Vocal Clarity', detail: 'Crisp vocals' },
+  { id: 'Acoustic', detail: 'Warm shimmer' },
+  { id: 'Custom', detail: '4-band custom' },
+];
+
+const CUSTOM_EQ_BANDS_META = [
+  { label: 'Bass', freq: '85 Hz' },
+  { label: 'Warmth', freq: '250 Hz' },
+  { label: 'Vocals', freq: '1.8 kHz' },
+  { label: 'Air', freq: '6.5 kHz' },
+] as const;
+
+function formatMegabytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return 'Offline';
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function ThemeSettingsModal({
+  isOpen,
+  currentTheme,
+  playerActivated,
+  hasPreparedQueue,
+  smartGesturesEnabled,
+  customColors,
+  dailyMixes,
+  cachedSession,
+  recentTracksCount,
+  offlineTracks,
+  currentTrack,
+  savingOfflineIds,
+  gaplessEnabled,
+  normalizationEnabled,
+  hiResEnabled,
+  eqPreset,
+  customEqBands,
+  smartSearchQuery,
+  isSearchingRemote,
+  smartSearchChips,
+  smartSearchStatus,
+  onTogglePlayer,
+  onToggleSmartGestures,
+  onToggleGapless,
+  onToggleNormalization,
+  onToggleHiRes,
+  onSelectEqPreset,
+  onChangeCustomEqBand,
+  onResetCustomEq,
+  onChangeSmartSearchQuery,
+  onRunSmartSearch,
+  onLaunchDailyMix,
+  onResumeCachedSession,
+  onClearOfflineCache,
+  onToggleOfflineSave,
+  onLoadOfflineTrack,
+  onRemoveOfflineTrack,
+  onSelectTheme,
+  onChangeCustomColors,
+  onResetCustomColors,
+  designSettings,
+  dynamicAccentHex,
+  onUpdateDesignSettings,
+  onResetDesignSettings,
+  onClose,
+}: ThemeSettingsModalProps) {
+  const [settingsSection, setSettingsSection] = useState<
+    'STUDIO' | 'DESIGN' | 'MIXES_CACHE' | 'APPEARANCE'
+  >('STUDIO');
+
+  if (!isOpen) return null;
+
+  const toggleDesignFlag = (
+    key:
+      | 'modernBlurEnabled'
+      | 'startButtonGlowEnabled'
+      | 'fluidAnimationsEnabled'
+      | 'dynamicAccentEnabled'
+      | 'interactiveWaveformEnabled'
+      | 'adaptiveGlowEnabled'
+      | 'ambientTransitionsEnabled'
+  ) => {
+    onUpdateDesignSettings({
+      ...designSettings,
+      [key]: !designSettings[key],
+    });
+  };
+
+  const totalOfflineBytes = offlineTracks.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const currentSavedOffline = currentTrack
+    ? offlineTracks.some((item) => item.track.id === currentTrack.id)
+    : false;
+  const currentSavingOffline = currentTrack
+    ? savingOfflineIds.includes(currentTrack.id)
+    : false;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Studio Settings"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 px-4 backdrop-blur-xs"
+      onClick={onClose}
+    >
+      <div
+        className="rk-card rk-glow-frame max-h-[90vh] w-full max-w-2xl overflow-y-auto border border-[var(--rk-border-strong)] bg-[var(--rk-surface)] p-5 sm:p-7 rk-queue-scroll"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--rk-border)] pb-4">
+          <div>
+            <h2 className="font-display text-xl font-bold tracking-tight text-[var(--rk-text)]">
+              Studio Settings
+            </h2>
+            <p className="mt-1 text-xs text-[var(--rk-text-muted)]">
+              Launch the music player, manage Daily Mixes &amp; cache, configure Hi-Res EQ, gestures, and theme
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rk-btn border border-[var(--rk-border)] px-3.5 py-1.5 text-xs font-semibold text-[var(--rk-text)] hover:border-[var(--rk-border-strong)] hover:bg-[var(--rk-surface-alt)] shrink-0"
+          >
+            CLOSE
+          </button>
+        </div>
+
+        {/* Settings Category Navigation Tabs */}
+        <div className="mt-4 grid grid-cols-4 gap-1.5 rounded-2xl border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/70 p-1.5">
+          <button
+            type="button"
+            onClick={() => setSettingsSection('STUDIO')}
+            className={`rk-btn py-2 px-1.5 text-[10px] font-bold tracking-wider transition-colors sm:text-[11px] ${
+              settingsSection === 'STUDIO'
+                ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+            }`}
+          >
+            AUDIO
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsSection('DESIGN')}
+            className={`rk-btn py-2 px-1.5 text-[10px] font-bold tracking-wider transition-colors sm:text-[11px] ${
+              settingsSection === 'DESIGN'
+                ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+            }`}
+          >
+            DESIGN
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsSection('MIXES_CACHE')}
+            className={`rk-btn py-2 px-1.5 text-[10px] font-bold tracking-wider transition-colors sm:text-[11px] ${
+              settingsSection === 'MIXES_CACHE'
+                ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+            }`}
+          >
+            MIXES &amp; CACHE
+          </button>
+          <button
+            type="button"
+            onClick={() => setSettingsSection('APPEARANCE')}
+            className={`rk-btn py-2 px-1.5 text-[10px] font-bold tracking-wider transition-colors sm:text-[11px] ${
+              settingsSection === 'APPEARANCE'
+                ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+            }`}
+          >
+            THEME
+          </button>
+        </div>
+
+        {settingsSection === 'DESIGN' ? (
+          /* Dedicated DESIGN Submenu */
+          <div className="mt-5 space-y-5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                  DESIGN STUDIO CUSTOMISATIONS
+                </div>
+                <p className="mt-0.5 text-xs text-[var(--rk-text-muted)]">
+                  Minimalist theme builder, album-synced adaptive glow containers, ambient transitions, blur, typography, and visualizer
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onResetDesignSettings}
+                className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface-alt)] px-3 py-1.5 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)] hover:text-[var(--rk-text)] shrink-0 whitespace-nowrap"
+              >
+                RESET DESIGN
+              </button>
+            </div>
+
+            {/* Minimalist Theme Builder for Custom Colour Palettes */}
+            <div className="rk-card rk-glow-frame border border-[var(--rk-border-strong)] bg-[var(--rk-surface-alt)]/60 p-4 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      MINIMALIST THEME BUILDER
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        currentTheme === 'custom'
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {currentTheme === 'custom' ? 'CUSTOM ACTIVE' : 'STANDBY'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Build and preview your own minimalist 4-tone colour palette across the studio
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {currentTheme !== 'custom' && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectTheme('custom')}
+                      className="rk-btn bg-[var(--rk-accent)] px-3 py-1.5 text-[10px] font-bold tracking-wider text-[var(--rk-accent-text)] hover:opacity-90 whitespace-nowrap"
+                    >
+                      APPLY CUSTOM
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onResetCustomColors}
+                    className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)] px-2.5 py-1.5 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)] hover:text-[var(--rk-text)] whitespace-nowrap"
+                  >
+                    RESET
+                  </button>
+                </div>
+              </div>
+
+              {/* Minimalist Quick Presets */}
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {MINIMALIST_PALETTE_PRESETS.map((preset) => {
+                  const isMatch =
+                    currentTheme === 'custom' &&
+                    customColors.bg.toLowerCase() === preset.colors.bg.toLowerCase() &&
+                    customColors.surface.toLowerCase() === preset.colors.surface.toLowerCase() &&
+                    customColors.accent.toLowerCase() === preset.colors.accent.toLowerCase() &&
+                    customColors.text.toLowerCase() === preset.colors.text.toLowerCase();
+
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => {
+                        onChangeCustomColors(preset.colors);
+                        onSelectTheme('custom');
+                      }}
+                      className={`rk-btn flex flex-col gap-1.5 border px-2.5 py-2 text-left transition-colors ${
+                        isMatch
+                          ? 'border-[var(--rk-accent)] bg-[var(--rk-surface)] ring-1 ring-[var(--rk-accent)]'
+                          : 'border-[var(--rk-border)] bg-[var(--rk-surface)]/80 hover:border-[var(--rk-border-strong)]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1">
+                        <span
+                          className="h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: preset.colors.bg }}
+                        />
+                        <span
+                          className="h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: preset.colors.surface }}
+                        />
+                        <span
+                          className="h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: preset.colors.accent }}
+                        />
+                        <span
+                          className="h-3 w-3 rounded-full border border-black/15"
+                          style={{ backgroundColor: preset.colors.text }}
+                        />
+                      </div>
+                      <span className="truncate text-[10px] font-bold text-[var(--rk-text)]">
+                        {preset.name}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* 4-Channel Palette Pickers */}
+              <div className="grid grid-cols-2 gap-2.5">
+                {COLOR_FIELDS.map((field) => (
+                  <label
+                    key={field.key}
+                    className="rk-btn flex items-center justify-between gap-2 border border-[var(--rk-border)] bg-[var(--rk-surface)] px-3 py-2 cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[var(--rk-text)]">
+                        {field.label}
+                      </div>
+                      <div className="font-mono text-[10px] uppercase tabular-nums text-[var(--rk-text-muted)]">
+                        {customColors[field.key]}
+                      </div>
+                    </div>
+                    <input
+                      type="color"
+                      aria-label={`Minimalist Builder ${field.label} color`}
+                      value={customColors[field.key]}
+                      onChange={(e) => {
+                        onChangeCustomColors({
+                          ...customColors,
+                          [field.key]: e.target.value,
+                        });
+                        if (currentTheme !== 'custom') {
+                          onSelectTheme('custom');
+                        }
+                      }}
+                      className="h-7 w-9 shrink-0 cursor-pointer rounded-md border border-[var(--rk-border)] bg-transparent p-0"
+                    />
+                  </label>
+                ))}
+              </div>
+
+              {/* Live Minimalist Preview Bar */}
+              <div
+                className="flex items-center justify-between gap-3 rounded-xl border border-[var(--rk-border)] px-3.5 py-2.5"
+                style={{
+                  backgroundColor: customColors.bg,
+                  color: customColors.text,
+                }}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className="h-6 w-6 shrink-0 rounded-lg border border-white/15"
+                    style={{ backgroundColor: customColors.surface }}
+                  />
+                  <div className="min-w-0">
+                    <div className="truncate text-[11px] font-bold">
+                      Minimalist Palette Preview
+                    </div>
+                    <div className="truncate text-[10px] opacity-75">
+                      Canvas · Card Surface · Typography
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className="shrink-0 rounded-lg px-2.5 py-1 text-[10px] font-bold tracking-wider"
+                  style={{
+                    backgroundColor: customColors.accent,
+                    color: customColors.bg,
+                  }}
+                >
+                  ACCENT
+                </span>
+              </div>
+            </div>
+
+            {/* Adaptive Glow Containers (Soft Ambient Light from Album Art) */}
+            <div className="rk-card border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      ADAPTIVE GLOW CONTAINERS
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.adaptiveGlowEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.adaptiveGlowEnabled ? 'ON' : 'OFF'}
+                    </span>
+                    {designSettings.adaptiveGlowEnabled && (
+                      <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--rk-text-muted)]">
+                        <span
+                          aria-hidden="true"
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{
+                            backgroundColor: dynamicAccentHex ?? 'var(--rk-accent)',
+                          }}
+                        />
+                        {dynamicAccentHex
+                          ? `Album Glow ${dynamicAccentHex.toUpperCase()}`
+                          : 'Theme Standby Glow'}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Studio panels emit soft ambient light sampled dynamically from active album art
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.adaptiveGlowEnabled}
+                  aria-label="Toggle Adaptive Glow Containers"
+                  onClick={() => toggleDesignFlag('adaptiveGlowEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.adaptiveGlowEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.adaptiveGlowEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {designSettings.adaptiveGlowEnabled && (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                      EMISSION INTENSITY
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-1">
+                      {(
+                        [
+                          { id: 'soft', label: 'Soft' },
+                          { id: 'balanced', label: 'Balanced' },
+                          { id: 'radiant', label: 'Radiant' },
+                        ] as { id: AdaptiveGlowIntensity; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onUpdateDesignSettings({
+                              ...designSettings,
+                              adaptiveGlowIntensity: opt.id,
+                            })
+                          }
+                          className={`rounded-lg py-1.5 text-[10px] font-bold transition-colors whitespace-nowrap ${
+                            designSettings.adaptiveGlowIntensity === opt.id
+                              ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                              : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                      LIGHT SPREAD
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-1">
+                      {(
+                        [
+                          { id: 'tight', label: 'Tight' },
+                          { id: 'ambient', label: 'Ambient' },
+                          { id: 'halo', label: 'Halo' },
+                        ] as { id: AdaptiveGlowSpread; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onUpdateDesignSettings({
+                              ...designSettings,
+                              adaptiveGlowSpread: opt.id,
+                            })
+                          }
+                          className={`rounded-lg py-1.5 text-[10px] font-bold transition-colors whitespace-nowrap ${
+                            designSettings.adaptiveGlowSpread === opt.id
+                              ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                              : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Ambient Lighting Transitions (Seamless Navigation Flow) */}
+            <div className="rk-card border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      AMBIENT LIGHTING TRANSITIONS
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.ambientTransitionsEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.ambientTransitionsEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Directional lighting washes and stage crossfades for seamless navigation flow
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.ambientTransitionsEnabled}
+                  aria-label="Toggle Ambient Lighting Transitions"
+                  onClick={() => toggleDesignFlag('ambientTransitionsEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.ambientTransitionsEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.ambientTransitionsEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {designSettings.ambientTransitionsEnabled && (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                      LIGHTING STYLE
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-1">
+                      {(
+                        [
+                          { id: 'aurora', label: 'Aurora' },
+                          { id: 'horizon', label: 'Horizon' },
+                          { id: 'pulse', label: 'Pulse' },
+                        ] as { id: AmbientTransitionStyle; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onUpdateDesignSettings({
+                              ...designSettings,
+                              ambientTransitionStyle: opt.id,
+                            })
+                          }
+                          className={`rounded-lg py-1.5 text-[10px] font-bold transition-colors whitespace-nowrap ${
+                            designSettings.ambientTransitionStyle === opt.id
+                              ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                              : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                      FLOW SPEED
+                    </div>
+                    <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-1">
+                      {(
+                        [
+                          { id: 'brisk', label: 'Brisk' },
+                          { id: 'smooth', label: 'Smooth' },
+                          { id: 'cinematic', label: 'Cinematic' },
+                        ] as { id: AmbientTransitionSpeed; label: string }[]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onUpdateDesignSettings({
+                              ...designSettings,
+                              ambientTransitionSpeed: opt.id,
+                            })
+                          }
+                          className={`rounded-lg py-1.5 text-[10px] font-bold transition-colors whitespace-nowrap ${
+                            designSettings.ambientTransitionSpeed === opt.id
+                              ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                              : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              {/* 1. Modern Blur Effect */}
+              <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      MODERN BLUR EFFECT
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.modernBlurEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.modernBlurEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Frosted backdrop blur across studio cards, headers, and modal panels
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.modernBlurEnabled}
+                  aria-label="Toggle Modern Blur Effect"
+                  onClick={() => toggleDesignFlag('modernBlurEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.modernBlurEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.modernBlurEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 2. Ambient Glow around START button */}
+              <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      START BUTTON AMBIENT GLOW
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.startButtonGlowEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.startButtonGlowEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Soft breathing halo aura around the Welcome screen START button
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.startButtonGlowEnabled}
+                  aria-label="Toggle START Button Ambient Glow"
+                  onClick={() => toggleDesignFlag('startButtonGlowEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.startButtonGlowEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.startButtonGlowEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 3. Fluid Card Animations */}
+              <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      FLUID CARD ANIMATIONS
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.fluidAnimationsEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.fluidAnimationsEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Spring-eased card entrances, hover elevation, and tactile press motion
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.fluidAnimationsEnabled}
+                  aria-label="Toggle Fluid Card Animations"
+                  onClick={() => toggleDesignFlag('fluidAnimationsEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.fluidAnimationsEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.fluidAnimationsEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* 4. Dynamic Accent Matching (Album Art Sync) */}
+              <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      DYNAMIC ACCENT MATCHING
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.dynamicAccentEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.dynamicAccentEnabled ? 'ON' : 'OFF'}
+                    </span>
+                    {designSettings.dynamicAccentEnabled && dynamicAccentHex && (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--rk-border)] bg-[var(--rk-surface)] px-2 py-0.5 font-mono text-[10px] text-[var(--rk-text)]">
+                        <span
+                          aria-hidden="true"
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: dynamicAccentHex }}
+                        />
+                        {dynamicAccentHex.toUpperCase()}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Samples active track album art palette to sync buttons, borders, and wave accents
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.dynamicAccentEnabled}
+                  aria-label="Toggle Dynamic Accent Matching"
+                  onClick={() => toggleDesignFlag('dynamicAccentEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.dynamicAccentEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.dynamicAccentEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {/* 5. Custom Typography Options */}
+            <div className="rk-card border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                    CUSTOM TYPOGRAPHY
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Choose studio typeface pairing and interface text scale
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-1">
+                  {(
+                    [
+                      { id: 'compact', label: 'SM' },
+                      { id: 'standard', label: 'MD' },
+                      { id: 'large', label: 'LG' },
+                    ] as { id: TypographyScale; label: string }[]
+                  ).map((sc) => (
+                    <button
+                      key={sc.id}
+                      type="button"
+                      onClick={() =>
+                        onUpdateDesignSettings({
+                          ...designSettings,
+                          typographyScale: sc.id,
+                        })
+                      }
+                      className={`rounded-lg px-2.5 py-1 text-[10px] font-bold tracking-wider transition-colors ${
+                        designSettings.typographyScale === sc.id
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]'
+                      }`}
+                    >
+                      {sc.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    {
+                      id: 'studio',
+                      title: 'Studio Serif',
+                      pair: 'Fraunces + Jakarta',
+                    },
+                    {
+                      id: 'modern',
+                      title: 'Modern Sans',
+                      pair: 'Space Grotesk + Inter',
+                    },
+                    {
+                      id: 'editorial',
+                      title: 'Editorial',
+                      pair: 'Playfair + DM Sans',
+                    },
+                    {
+                      id: 'mono',
+                      title: 'Technical Mono',
+                      pair: 'JetBrains Mono',
+                    },
+                  ] as { id: TypographyPreset; title: string; pair: string }[]
+                ).map((tp) => {
+                  const active = designSettings.typographyPreset === tp.id;
+                  return (
+                    <button
+                      key={tp.id}
+                      type="button"
+                      onClick={() =>
+                        onUpdateDesignSettings({
+                          ...designSettings,
+                          typographyPreset: tp.id,
+                        })
+                      }
+                      className={`rk-btn border px-3 py-2 text-left transition-colors ${
+                        active
+                          ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{tp.title}</div>
+                      <div
+                        className={`mt-0.5 text-[10px] ${
+                          active ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {tp.pair}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 6. Interactive Waveform Visualizer */}
+            <div className="rk-card border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                      INTERACTIVE WAVEFORM VISUALIZER
+                    </span>
+                    <span
+                      className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                        designSettings.interactiveWaveformEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {designSettings.interactiveWaveformEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                    Music-reactive FFT frequency spectrum with drag-and-hover scrub preview
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={designSettings.interactiveWaveformEnabled}
+                  aria-label="Toggle Interactive Waveform Visualizer"
+                  onClick={() => toggleDesignFlag('interactiveWaveformEnabled')}
+                  className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    designSettings.interactiveWaveformEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                      designSettings.interactiveWaveformEnabled
+                        ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {designSettings.interactiveWaveformEnabled && (
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: 'bars', label: 'Studio Bars' },
+                      { id: 'mirror', label: 'Mirror Spectrum' },
+                      { id: 'pulse', label: 'Pulse Crest' },
+                    ] as { id: WaveformVisualizerStyle; label: string }[]
+                  ).map((st) => {
+                    const active = designSettings.waveformStyle === st.id;
+                    return (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() =>
+                          onUpdateDesignSettings({
+                            ...designSettings,
+                            waveformStyle: st.id,
+                          })
+                        }
+                        className={`rk-btn border px-2.5 py-2 text-center text-[11px] font-bold transition-colors ${
+                          active
+                            ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                            : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                        }`}
+                      >
+                        {st.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : settingsSection === 'STUDIO' ? (
+          <div className="mt-5 space-y-5">
+            {/* Music Player Activation Toggle */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                PLAYER LAUNCH CONTROL
+              </div>
+              <div className="rk-card rk-glow-frame mt-2 flex items-center justify-between gap-4 border border-[var(--rk-border-strong)] bg-[var(--rk-surface-alt)]/75 p-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold tracking-wide text-[var(--rk-text)]">
+                      MUSIC PLAYER
+                    </span>
+                    <span
+                      className={`rk-btn px-2.5 py-0.5 text-[10px] font-bold tracking-wider ${
+                        playerActivated
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {playerActivated ? 'ACTIVE' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--rk-text-muted)]">
+                    {playerActivated
+                      ? 'Player interface is active. Switch OFF to pause and return to selection.'
+                      : hasPreparedQueue
+                        ? 'Your curated queue is ready. Toggle ON to open the RK07 music player.'
+                        : 'Toggle ON anytime to jump straight into the RK07 music player.'}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={playerActivated}
+                  aria-label="Toggle RK07 Music Player Interface"
+                  onClick={() => onTogglePlayer(!playerActivated)}
+                  className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    playerActivated
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-5 w-5 rounded-full transition-transform duration-200 ${
+                      playerActivated
+                        ? 'translate-x-6 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {/* Explicit Independent Audio Toggles: Gapless Playback, Audio Normalization & Hi-Res Audio Support */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                AUDIO ENGINE CONTROLS
+              </div>
+              <div className="mt-2 space-y-2.5">
+                <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                        GAPLESS PLAYBACK
+                      </span>
+                      <span
+                        className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                          gaplessEnabled
+                            ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                            : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {gaplessEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                      Pre-buffers next track &amp; blends dual-deck transitions with zero dead air
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={gaplessEnabled}
+                    aria-label="Toggle Gapless Playback"
+                    onClick={onToggleGapless}
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                      gaplessEnabled
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                        : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                        gaplessEnabled
+                          ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                          : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                        AUDIO NORMALIZATION
+                      </span>
+                      <span
+                        className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                          normalizationEnabled
+                            ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                            : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {normalizationEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                      Automatically levels loudness across quiet and loud songs per track
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={normalizationEnabled}
+                    aria-label="Toggle Audio Normalization"
+                    onClick={onToggleNormalization}
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                      normalizationEnabled
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                        : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                        normalizationEnabled
+                          ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                          : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                      }`}
+                    />
+                  </button>
+                </div>
+
+                <div className="rk-card flex items-center justify-between gap-3 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-bold tracking-wider text-[var(--rk-text)]">
+                        HI-RES AUDIO SUPPORT
+                      </span>
+                      <span
+                        className={`rk-btn px-2 py-0.5 text-[10px] font-bold tracking-wider ${
+                          hiResEnabled
+                            ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                            : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                        }`}
+                      >
+                        {hiResEnabled ? 'ON' : 'OFF'}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11px] text-[var(--rk-text-muted)]">
+                      320 kbps mastering limiter &amp; 10.5 kHz air harmonic stage
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={hiResEnabled}
+                    aria-label="Toggle Hi-Res Audio Support"
+                    onClick={onToggleHiRes}
+                    className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                      hiResEnabled
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                        : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`inline-block h-4 w-4 rounded-full transition-transform duration-200 ${
+                        hiResEnabled
+                          ? 'translate-x-5 bg-[var(--rk-accent-text)]'
+                          : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                      }`}
+                    />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Customisable EQ Presets */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                CUSTOMISABLE EQ PRESETS
+              </div>
+              <div className="rk-card mt-2 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5 space-y-3">
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {EQ_PRESET_OPTIONS.map((opt) => {
+                    const active = eqPreset === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onSelectEqPreset(opt.id)}
+                        className={`rk-btn border px-3 py-2 text-left transition-colors ${
+                          opt.id === 'Custom' ? 'col-span-2 sm:col-span-1' : ''
+                        } ${
+                          active
+                            ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                            : 'border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{opt.id}</div>
+                        <div
+                          className={`mt-0.5 truncate text-[10px] ${
+                            active ? 'opacity-85' : 'text-[var(--rk-text-muted)]'
+                          }`}
+                        >
+                          {opt.detail}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {eqPreset === 'Custom' && (
+                  <div className="rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-3 space-y-2">
+                    <div className="flex items-center justify-between text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)]">
+                      <span>4-BAND STUDIO CURVE (-9 dB TO +9 dB)</span>
+                      <button
+                        type="button"
+                        onClick={onResetCustomEq}
+                        className="text-[var(--rk-accent)] hover:opacity-80"
+                      >
+                        RESET FLAT
+                      </button>
+                    </div>
+                    {CUSTOM_EQ_BANDS_META.map((band, bandIdx) => {
+                      const idx = bandIdx as 0 | 1 | 2 | 3;
+                      const val = customEqBands[idx];
+                      return (
+                        <div key={band.freq} className="flex items-center gap-3">
+                          <span className="w-20 shrink-0 text-[11px] font-semibold text-[var(--rk-text)]">
+                            {band.label}{' '}
+                            <span className="font-mono text-[10px] text-[var(--rk-text-muted)]">
+                              {band.freq}
+                            </span>
+                          </span>
+                          <input
+                            type="range"
+                            min={-9}
+                            max={9}
+                            step={0.5}
+                            aria-label={`Settings ${band.label} ${band.freq} gain`}
+                            value={val}
+                            onChange={(e) =>
+                              onChangeCustomEqBand(idx, Number(e.target.value))
+                            }
+                            className="rk-volume-slider flex-1"
+                          />
+                          <span className="w-12 shrink-0 text-right font-mono text-[11px] tabular-nums text-[var(--rk-accent)]">
+                            {val > 0 ? `+${val}` : val} dB
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Smart Keyword Search inside Settings */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                SMART KEYWORD SEARCH
+              </div>
+              <div className="rk-card mt-2 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-3.5 space-y-2.5">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    onRunSmartSearch(smartSearchQuery);
+                  }}
+                  className="flex items-center gap-2"
+                >
+                  <input
+                    type="text"
+                    value={smartSearchQuery}
+                    onChange={(e) => onChangeSmartSearchQuery(e.target.value)}
+                    placeholder="SEARCH BY MOOD, 90S, ARTIST, LYRIC VIBE..."
+                    aria-label="Smart keyword search in settings"
+                    className="rk-btn w-full border border-[var(--rk-border)] bg-[var(--rk-surface)] px-3.5 py-2 text-xs text-[var(--rk-text)] placeholder:text-[var(--rk-text-muted)] focus:border-[var(--rk-border-strong)] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isSearchingRemote}
+                    className="rk-btn bg-[var(--rk-accent)] px-4 py-2 text-xs font-bold text-[var(--rk-accent-text)] hover:opacity-90 whitespace-nowrap shrink-0 disabled:opacity-50"
+                  >
+                    {isSearchingRemote ? '...' : 'SEARCH'}
+                  </button>
+                </form>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {smartSearchChips.map((chip) => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() => {
+                        onChangeSmartSearchQuery(chip);
+                        onRunSmartSearch(chip);
+                      }}
+                      className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)] px-2.5 py-0.5 text-[10px] font-semibold text-[var(--rk-text-muted)] hover:border-[var(--rk-accent)] hover:text-[var(--rk-text)]"
+                    >
+                      #{chip}
+                    </button>
+                  ))}
+                </div>
+
+                {smartSearchStatus && (
+                  <p className="text-[11px] font-medium text-[var(--rk-accent)]">
+                    {smartSearchStatus}
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {/* Smart Gesture Controls (Strictly Toggleable inside SETTINGS) */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                INTERACTION CONTROLS
+              </div>
+              <div className="rk-card mt-2 flex items-center justify-between gap-4 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-bold tracking-wide text-[var(--rk-text)]">
+                      SMART GESTURE CONTROLS
+                    </span>
+                    <span
+                      className={`rk-btn px-2.5 py-0.5 text-[10px] font-bold tracking-wider ${
+                        smartGesturesEnabled
+                          ? 'bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                          : 'border border-[var(--rk-border)] bg-[var(--rk-surface)] text-[var(--rk-text-muted)]'
+                      }`}
+                    >
+                      {smartGesturesEnabled ? 'ON' : 'OFF'}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs leading-relaxed text-[var(--rk-text-muted)]">
+                    Swipe left/right on Now Playing for NEXT/PREV, swipe up/down for volume, and double-tap to play or pause.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={smartGesturesEnabled}
+                  aria-label="Toggle Smart Gesture Controls"
+                  onClick={() => onToggleSmartGestures(!smartGesturesEnabled)}
+                  className={`relative inline-flex h-8 w-14 shrink-0 cursor-pointer items-center rounded-full border p-1 transition-colors ${
+                    smartGesturesEnabled
+                      ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)]'
+                      : 'border-[var(--rk-border-strong)] bg-[var(--rk-surface)]'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`inline-block h-5 w-5 rounded-full transition-transform duration-200 ${
+                      smartGesturesEnabled
+                        ? 'translate-x-6 bg-[var(--rk-accent-text)]'
+                        : 'translate-x-0 bg-[var(--rk-text-muted)]'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : settingsSection === 'MIXES_CACHE' ? (
+          <div className="mt-5 space-y-6">
+            {/* Migrated Local Cache Manager & Cache Status Displays */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                LOCAL CACHE MANAGER &amp; STATUS
+              </div>
+              <div className="rk-card rk-glow-frame mt-2.5 border border-[var(--rk-border-strong)] bg-[var(--rk-surface-alt)]/70 p-4 space-y-4">
+                <div className="grid grid-cols-3 gap-2.5 text-center">
+                  <div className="rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-2.5">
+                    <div className="font-mono text-sm font-bold tabular-nums text-[var(--rk-text)]">
+                      {cachedSession ? cachedSession.playlist.length : 0}
+                    </div>
+                    <div className="mt-0.5 text-[10px] font-semibold tracking-wider text-[var(--rk-text-muted)]">
+                      CACHED QUEUE
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-2.5">
+                    <div className="font-mono text-sm font-bold tabular-nums text-[var(--rk-text)]">
+                      {recentTracksCount}
+                    </div>
+                    <div className="mt-0.5 text-[10px] font-semibold tracking-wider text-[var(--rk-text-muted)]">
+                      RECENT TRACKS
+                    </div>
+                  </div>
+                  <div className="rounded-xl border border-[var(--rk-border)] bg-[var(--rk-surface)] p-2.5">
+                    <div className="font-mono text-sm font-bold tabular-nums text-[var(--rk-accent)]">
+                      {offlineTracks.length}
+                    </div>
+                    <div className="mt-0.5 text-[10px] font-semibold tracking-wider text-[var(--rk-text-muted)]">
+                      SAVED OFFLINE
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <h3 className="font-display text-base font-bold text-[var(--rk-text)]">
+                    {cachedSession
+                      ? `Saved Session Ready (${cachedSession.playlist.length} tracks)`
+                      : recentTracksCount > 0
+                        ? `Recently Played Archive (${recentTracksCount} tracks)`
+                        : 'Session Cache Standby'}
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[var(--rk-text-muted)]">
+                    {cachedSession
+                      ? `Last cued: ${cachedSession.playlist[cachedSession.currentIndex]?.title ?? 'Track 1'} · Preserved locally without network re-fetching`
+                      : 'Start listening or load a mix to cache your session queue locally.'}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {cachedSession && (
+                    <button
+                      type="button"
+                      onClick={onResumeCachedSession}
+                      className="rk-btn bg-[var(--rk-accent)] px-4 py-2 text-xs font-bold tracking-wider text-[var(--rk-accent-text)] hover:opacity-90 whitespace-nowrap"
+                    >
+                      RESUME CACHED QUEUE
+                    </button>
+                  )}
+                  {(cachedSession || recentTracksCount > 0) && (
+                    <button
+                      type="button"
+                      onClick={onClearOfflineCache}
+                      className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)] px-4 py-2 text-xs font-semibold tracking-wider text-[var(--rk-text-muted)] hover:border-[var(--rk-border-strong)] hover:text-[var(--rk-text)] whitespace-nowrap"
+                    >
+                      CLEAR SESSION CACHE
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Offline Song Saving Management inside Settings */}
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                  OFFLINE SONG SAVING ({offlineTracks.length} · {formatMegabytes(totalOfflineBytes)})
+                </div>
+                {currentTrack && (
+                  <button
+                    type="button"
+                    onClick={() => onToggleOfflineSave(currentTrack)}
+                    disabled={currentSavingOffline}
+                    className={`rk-btn border px-3 py-1 text-[10px] font-bold tracking-wider ${
+                      currentSavedOffline
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-accent)] text-[var(--rk-accent-text)]'
+                        : 'border-[var(--rk-border)] bg-[var(--rk-surface-alt)] text-[var(--rk-text)] hover:border-[var(--rk-border-strong)]'
+                    }`}
+                  >
+                    {currentSavingOffline
+                      ? 'SAVING...'
+                      : currentSavedOffline
+                        ? `SAVED: ${currentTrack.title.slice(0, 18)}`
+                        : `SAVE CURRENT: ${currentTrack.title.slice(0, 16)}`}
+                  </button>
+                )}
+              </div>
+
+              <div className="rk-card mt-2.5 border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/45 p-3">
+                {offlineTracks.length === 0 ? (
+                  <p className="py-3 text-center text-xs text-[var(--rk-text-muted)]">
+                    No full songs saved offline yet. Cue any song and save it here or from the player deck for offline playback.
+                  </p>
+                ) : (
+                  <div className="max-h-44 divide-y divide-[var(--rk-border)] overflow-y-auto pr-1 rk-queue-scroll">
+                    {offlineTracks.map((entry) => (
+                      <div
+                        key={entry.track.id}
+                        className="flex items-center justify-between gap-2 py-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onLoadOfflineTrack(entry.track)}
+                          className="min-w-0 flex-1 text-left hover:opacity-80"
+                        >
+                          <div className="truncate text-xs font-bold text-[var(--rk-text)]">
+                            {entry.track.title}
+                          </div>
+                          <div className="truncate text-[11px] text-[var(--rk-text-muted)]">
+                            {entry.track.artist} · {formatMegabytes(entry.sizeBytes)}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRemoveOfflineTrack(entry.track.id)}
+                          className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)] px-2.5 py-1 text-[10px] font-bold text-[var(--rk-text-muted)] hover:text-[var(--rk-text)] shrink-0"
+                        >
+                          REMOVE
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Migrated Personalized Daily Mixes */}
+            <div>
+              <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+                PERSONALIZED DAILY MIXES
+              </div>
+              <p className="mt-1 text-xs text-[var(--rk-text-muted)]">
+                Refreshed daily from your listening affinity · Selecting a mix loads tracks strictly paused
+              </p>
+              <div className="mt-2.5 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {dailyMixes.map((mix) => (
+                  <button
+                    key={mix.id}
+                    type="button"
+                    onClick={() => onLaunchDailyMix(mix)}
+                    className="rk-card group flex flex-col justify-between border border-[var(--rk-border)] bg-[var(--rk-surface-alt)]/55 p-4 text-left transition-all hover:border-[var(--rk-accent)]"
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-[var(--rk-text-muted)]">
+                        <span>{mix.eyebrow}</span>
+                        <span className="font-mono tabular-nums">{mix.trackCountHint}</span>
+                      </div>
+                      <h3 className="mt-1 font-display text-base font-bold text-[var(--rk-text)] group-hover:text-[var(--rk-accent)]">
+                        {mix.title}
+                      </h3>
+                      <p className="mt-1 text-[11px] leading-relaxed text-[var(--rk-text-muted)]">
+                        {mix.subtitle}
+                      </p>
+                    </div>
+
+                    <div className="mt-3 flex items-center justify-between border-t border-[var(--rk-border)] pt-2.5 text-[11px]">
+                      <span className="text-[var(--rk-text-muted)] truncate">
+                        {mix.languages.join(' / ')} · {mix.recommendedMode}
+                      </span>
+                      <span className="font-bold tracking-wider text-[var(--rk-accent)] whitespace-nowrap shrink-0">
+                        LOAD MIX →
+                      </span>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        ) : (
+          /* Visual Theme Modes & Custom Colour Theme Builder */
+          <div className="mt-5 space-y-4">
+            <div className="text-[11px] font-bold tracking-[0.16em] text-[var(--rk-text-muted)]">
+              APPEARANCE MODE
+            </div>
+            <div className="space-y-3">
+              {THEME_OPTIONS.map((opt) => {
+                const active = currentTheme === opt.id;
+                const bgSwatch =
+                  opt.id === 'custom' ? customColors.bg : opt.bgPreview;
+                const cardSwatch =
+                  opt.id === 'custom' ? customColors.surface : opt.cardPreview;
+                const accentSwatch =
+                  opt.id === 'custom' ? customColors.accent : opt.accentPreview;
+                const secondarySwatch =
+                  opt.id === 'custom' ? customColors.text : opt.secondaryPreview;
+
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => onSelectTheme(opt.id)}
+                    className={`rk-card flex w-full items-center justify-between gap-4 border p-4 text-left ${
+                      active
+                        ? 'border-[var(--rk-accent)] bg-[var(--rk-surface-alt)] ring-1 ring-[var(--rk-accent)]'
+                        : 'border-[var(--rk-border)] bg-[var(--rk-surface)] hover:border-[var(--rk-border-strong)]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold tracking-wide text-[var(--rk-text)]">
+                          {opt.title}
+                        </span>
+                        {active && (
+                          <span className="rk-btn bg-[var(--rk-accent)] px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-[var(--rk-accent-text)]">
+                            ACTIVE
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-[var(--rk-text-muted)]">
+                        {opt.subtitle}
+                      </p>
+                    </div>
+
+                    {/* Theme visual swatch */}
+                    <div
+                      aria-hidden="true"
+                      className="flex h-12 w-20 shrink-0 items-center justify-center gap-1.5 rounded-2xl border border-black/15 p-1.5"
+                      style={{ backgroundColor: bgSwatch }}
+                    >
+                      <span
+                        className="h-full w-4 rounded-full"
+                        style={{ backgroundColor: cardSwatch }}
+                      />
+                      <span
+                        className="h-full w-4 rounded-full"
+                        style={{ backgroundColor: accentSwatch }}
+                      />
+                      <span
+                        className="h-full w-4 rounded-full"
+                        style={{ backgroundColor: secondarySwatch }}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Live Custom Theme Colour Pickers */}
+            {currentTheme === 'custom' && (
+              <div className="rk-card border border-[var(--rk-border-strong)] bg-[var(--rk-surface-alt)]/75 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold tracking-[0.14em] text-[var(--rk-text)]">
+                    CUSTOM COLOUR PALETTE
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onResetCustomColors}
+                    className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)] px-2.5 py-1 text-[10px] font-bold tracking-wider text-[var(--rk-text-muted)] hover:text-[var(--rk-text)]"
+                  >
+                    RESET DEFAULT
+                  </button>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  {COLOR_FIELDS.map((field) => (
+                    <label
+                      key={field.key}
+                      className="rk-btn flex items-center justify-between gap-2 border border-[var(--rk-border)] bg-[var(--rk-surface)] px-3 py-2 cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-[var(--rk-text)]">
+                          {field.label}
+                        </div>
+                        <div className="font-mono text-[10px] uppercase text-[var(--rk-text-muted)]">
+                          {customColors[field.key]}
+                        </div>
+                      </div>
+                      <input
+                        type="color"
+                        aria-label={`Custom ${field.label} color`}
+                        value={customColors[field.key]}
+                        onChange={(e) =>
+                          onChangeCustomColors({
+                            ...customColors,
+                            [field.key]: e.target.value,
+                          })
+                        }
+                        className="h-7 w-9 shrink-0 cursor-pointer rounded-md border border-[var(--rk-border)] bg-transparent p-0"
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

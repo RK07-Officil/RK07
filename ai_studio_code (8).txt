@@ -1,0 +1,260 @@
+import {
+  DailyMix,
+  LanguageOption,
+  MoodOption,
+  StreamTrack,
+} from '../types/dj';
+
+const PROFILE_KEY = 'rk07_taste_profile_v1';
+
+interface TasteProfile {
+  languages: Partial<Record<LanguageOption, number>>;
+  moods: Partial<Record<MoodOption, number>>;
+  artists: Record<string, number>;
+  sessionCount: number;
+  lastUpdated: string;
+}
+
+const DEFAULT_PROFILE: TasteProfile = {
+  languages: {},
+  moods: {},
+  artists: {},
+  sessionCount: 0,
+  lastUpdated: '',
+};
+
+function loadProfile(): TasteProfile {
+  try {
+    const raw = window.localStorage.getItem(PROFILE_KEY);
+    if (!raw) return { ...DEFAULT_PROFILE, languages: {}, moods: {}, artists: {} };
+    const parsed = JSON.parse(raw) as Partial<TasteProfile>;
+    return {
+      languages: parsed.languages ?? {},
+      moods: parsed.moods ?? {},
+      artists: parsed.artists ?? {},
+      sessionCount: parsed.sessionCount ?? 0,
+      lastUpdated: parsed.lastUpdated ?? '',
+    };
+  } catch {
+    return { ...DEFAULT_PROFILE, languages: {}, moods: {}, artists: {} };
+  }
+}
+
+function saveProfile(profile: TasteProfile): void {
+  try {
+    window.localStorage.setItem(PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function recordSelectionAffinity(
+  languages: LanguageOption[],
+  moods: MoodOption[],
+  artists: string[]
+): void {
+  const profile = loadProfile();
+  for (const lang of languages) {
+    profile.languages[lang] = (profile.languages[lang] ?? 0) + 3;
+  }
+  for (const mood of moods) {
+    profile.moods[mood] = (profile.moods[mood] ?? 0) + 3;
+  }
+  for (const artist of artists) {
+    profile.artists[artist] = (profile.artists[artist] ?? 0) + 4;
+  }
+  profile.sessionCount += 1;
+  profile.lastUpdated = new Date().toISOString();
+  saveProfile(profile);
+}
+
+export function recordTrackPlayAffinity(track: StreamTrack): void {
+  const profile = loadProfile();
+  const primaryArtist = track.artist.split(/[,&]/)[0]?.trim();
+  if (primaryArtist && primaryArtist !== 'Unknown Artist') {
+    profile.artists[primaryArtist] = (profile.artists[primaryArtist] ?? 0) + 1;
+  }
+  profile.lastUpdated = new Date().toISOString();
+  saveProfile(profile);
+}
+
+function getTopKeys<T extends string>(
+  counts: Partial<Record<T, number>>,
+  fallback: T[],
+  limit: number
+): T[] {
+  const entries = Object.entries(counts) as [T, number][];
+  entries.sort((a, b) => (b[1] ?? 0) - (a[1] ?? 0));
+  const top = entries.slice(0, limit).map(([k]) => k);
+  return top.length > 0 ? top : fallback;
+}
+
+function getDaySeed(now: Date): number {
+  const dateStr = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+  let hash = 2166136261;
+  for (let i = 0; i < dateStr.length; i++) {
+    hash ^= dateStr.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash);
+}
+
+function getTimeWindowLabel(hour: number): {
+  slot: string;
+  mood: MoodOption;
+  mode: 'MAIN LINE' | 'FULL TRACK';
+} {
+  if (hour >= 5 && hour < 11) {
+    return { slot: 'Morning Focus', mood: 'SUFI', mode: 'FULL TRACK' };
+  }
+  if (hour >= 11 && hour < 17) {
+    return { slot: 'Afternoon Drive', mood: 'ROMANTIC', mode: 'FULL TRACK' };
+  }
+  if (hour >= 17 && hour < 22) {
+    return { slot: 'Evening Groove', mood: 'PARTY', mode: 'MAIN LINE' };
+  }
+  return { slot: 'Late Night Sessions', mood: 'HINDI SAD SONGS', mode: 'FULL TRACK' };
+}
+
+const DAILY_DISCOVERY_ROTATION: {
+  title: string;
+  subtitle: string;
+  languages: LanguageOption[];
+  moods: MoodOption[];
+  artists: string[];
+  mode: 'MAIN LINE' | 'FULL TRACK';
+}[] = [
+  {
+    title: 'Golden Era Vinyl Vault',
+    subtitle: 'Kishore Kumar, Lata Mangeshkar & R.D. Burman timeless classics',
+    languages: ['HINDI'],
+    moods: ['OLD SONGS ARCHIVE', 'RETRO'],
+    artists: ['Kishore Kumar', 'Lata Mangeshkar', 'Mohammed Rafi'],
+    mode: 'FULL TRACK',
+  },
+  {
+    title: 'Punjabi & Urban Bass',
+    subtitle: 'Diljit Dosanjh, Karan Aujla & AP Dhillon club essentials',
+    languages: ['PUNJABI'],
+    moods: ['PARTY', 'DANCE'],
+    artists: ['Diljit Dosanjh', 'Karan Aujla', 'AP Dhillon'],
+    mode: 'MAIN LINE',
+  },
+  {
+    title: 'Midnight Bollywood Ballads',
+    subtitle: 'Deep emotional melodies from Arijit Singh, Pritam & Atif Aslam',
+    languages: ['HINDI'],
+    moods: ['HINDI SAD SONGS', 'ROMANTIC'],
+    artists: ['Arijit Singh', 'Atif Aslam', 'Jubin Nautiyal'],
+    mode: 'FULL TRACK',
+  },
+  {
+    title: 'Global Pop & After-Hours',
+    subtitle: 'The Weeknd, Dua Lipa & crisp English dance-pop staples',
+    languages: ['ENGLISH'],
+    moods: ['DANCE', 'WORKOUT'],
+    artists: ['The Weeknd', 'Dua Lipa'],
+    mode: 'MAIN LINE',
+  },
+  {
+    title: 'Southern Beats & Folk Fusion',
+    subtitle: 'Anirudh Ravichander, A.R. Rahman & high-energy Garba rhythms',
+    languages: ['TAMIL / TELUGU', 'GARBA / GUJARATI'],
+    moods: ['DANCE', 'PARTY'],
+    artists: ['Anirudh Ravichander', 'A.R. Rahman', 'Aditya Gadhvi'],
+    mode: 'MAIN LINE',
+  },
+];
+
+export function getPersonalizedDailyMixes(now = new Date()): DailyMix[] {
+  const profile = loadProfile();
+  const seed = getDaySeed(now);
+  const timeSlot = getTimeWindowLabel(now.getHours());
+  const dateLabel = now.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
+
+  const hasHistory =
+    Object.keys(profile.languages).length > 0 ||
+    Object.keys(profile.moods).length > 0 ||
+    Object.keys(profile.artists).length > 0;
+
+  const topLanguages = getTopKeys(profile.languages, ['HINDI', 'PUNJABI'], 2);
+  const topMoods = getTopKeys(profile.moods, [timeSlot.mood, 'PARTY'], 2);
+  const topArtists = Object.entries(profile.artists)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([name]) => name);
+
+  const mix1: DailyMix = hasHistory
+    ? {
+        id: 'daily-mix-personal',
+        eyebrow: `Daily Mix 01 · ${dateLabel}`,
+        title: 'Your Top Rotation',
+        subtitle: `Tuned to ${topLanguages.join(' & ')} · ${
+          topArtists.length > 0 ? topArtists.slice(0, 2).join(', ') : topMoods.join(' & ')
+        }`,
+        languages: topLanguages,
+        moods: topMoods,
+        artists: topArtists,
+        recommendedMode: topMoods.includes('PARTY') || topMoods.includes('DANCE') ? 'MAIN LINE' : 'FULL TRACK',
+        trackCountHint: '100+ tracks',
+      }
+    : {
+        id: 'daily-mix-timeslot',
+        eyebrow: `Daily Mix 01 · ${dateLabel}`,
+        title: timeSlot.slot,
+        subtitle: `Curated for right now · ${timeSlot.mood} & Romantic melodies`,
+        languages: ['HINDI', 'ENGLISH'],
+        moods: [timeSlot.mood, 'ROMANTIC'],
+        artists: [],
+        recommendedMode: timeSlot.mode,
+        trackCountHint: '100+ tracks',
+      };
+
+  const rotA = DAILY_DISCOVERY_ROTATION[seed % DAILY_DISCOVERY_ROTATION.length];
+  const rotB = DAILY_DISCOVERY_ROTATION[(seed + 2) % DAILY_DISCOVERY_ROTATION.length];
+  const rotC = DAILY_DISCOVERY_ROTATION[(seed + 4) % DAILY_DISCOVERY_ROTATION.length];
+
+  const mix2: DailyMix = {
+    id: `daily-mix-a-${seed}`,
+    eyebrow: `Daily Mix 02 · ${timeSlot.slot}`,
+    title: rotA.title,
+    subtitle: rotA.subtitle,
+    languages: rotA.languages,
+    moods: rotA.moods,
+    artists: rotA.artists,
+    recommendedMode: rotA.mode,
+    trackCountHint: '100+ tracks',
+  };
+
+  const mix3: DailyMix = {
+    id: `daily-mix-b-${seed}`,
+    eyebrow: `Daily Mix 03 · ${hasHistory ? 'Taste Blend' : 'Curated Suite'}`,
+    title: hasHistory && topArtists.length > 0 ? `${topArtists[0]} Radio` : rotB.title,
+    subtitle:
+      hasHistory && topArtists.length > 0
+        ? `Deep catalog and related tracks anchored around ${topArtists[0]}`
+        : rotB.subtitle,
+    languages: hasHistory ? topLanguages : rotB.languages,
+    moods: hasHistory ? topMoods : rotB.moods,
+    artists: hasHistory && topArtists.length > 0 ? [topArtists[0]] : rotB.artists,
+    recommendedMode: rotB.mode,
+    trackCountHint: '100+ tracks',
+  };
+
+  const mix4: DailyMix = {
+    id: `daily-mix-c-${seed}`,
+    eyebrow: `Daily Mix 04 · Daily Discovery`,
+    title: rotC.title,
+    subtitle: rotC.subtitle,
+    languages: rotC.languages,
+    moods: rotC.moods,
+    artists: rotC.artists,
+    recommendedMode: rotC.mode,
+    trackCountHint: '100+ tracks',
+  };
+
+  return [mix1, mix2, mix3, mix4];
+}

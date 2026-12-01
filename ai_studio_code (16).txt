@@ -1,0 +1,321 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { fetchLyricsForTrack } from '../audio/lyricsApi';
+import { LyricsData, StreamTrack } from '../types/dj';
+
+interface LiveLyricsPanelProps {
+  track: StreamTrack | null;
+  currentTime: number;
+  duration: number;
+  isPlaying: boolean;
+  onSeek: (seconds: number) => void;
+  onVocalHookResolved?: (
+    trackId: string,
+    hookStartSec: number,
+    mainLineDurationSec: number
+  ) => void;
+}
+
+function formatLyricStamp(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${s.toString().padStart(2, '0')}`;
+}
+
+export function LiveLyricsPanel({
+  track,
+  currentTime,
+  duration,
+  isPlaying,
+  onSeek,
+  onVocalHookResolved,
+}: LiveLyricsPanelProps) {
+  const [lyrics, setLyrics] = useState<LyricsData | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [manualScrollPaused, setManualScrollPaused] = useState<boolean>(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const lineRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const resumeTimerRef = useRef<number | null>(null);
+  const onVocalHookResolvedRef = useRef(onVocalHookResolved);
+  onVocalHookResolvedRef.current = onVocalHookResolved;
+
+  useEffect(() => {
+    if (!track) {
+      setLyrics(null);
+      setIsLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoading(true);
+    setManualScrollPaused(false);
+    lineRefs.current = [];
+
+    fetchLyricsForTrack(track)
+      .then((res) => {
+        if (!cancelled) {
+          setLyrics(res);
+          setIsLoading(false);
+          if (res.hookRefinement) {
+            onVocalHookResolvedRef.current?.(
+              track.id,
+              res.hookRefinement.hookStartSec,
+              res.hookRefinement.mainLineDurationSec
+            );
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLyrics({
+            trackId: track.id,
+            synced: [],
+            plain: [],
+            isSynced: false,
+            instrumental: false,
+            sourceLabel: 'Unavailable',
+          });
+          setIsLoading(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [track]);
+
+  useEffect(() => {
+    return () => {
+      if (resumeTimerRef.current !== null) {
+        window.clearTimeout(resumeTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Full-length tracks track timestamps 1:1; only legacy <= 35s clips use preview offset fallback
+  const effectiveTime = useMemo(() => {
+    if (!track || !lyrics?.isSynced || lyrics.synced.length === 0) return currentTime;
+    const safeDur = duration > 0 ? duration : track.durationSec;
+    if (safeDur <= 35) {
+      const earlyLines = lyrics.synced.filter(
+        (l) => l.timeSec >= 1 && l.timeSec <= safeDur - 1
+      );
+      if (earlyLines.length < 2) {
+        return track.hookStartSec + currentTime;
+      }
+    }
+    return currentTime;
+  }, [track, lyrics, currentTime, duration]);
+
+  const activeLineIndex = useMemo(() => {
+    if (!lyrics?.isSynced || lyrics.synced.length === 0) return -1;
+    let active = -1;
+    for (let i = 0; i < lyrics.synced.length; i++) {
+      if (lyrics.synced[i].timeSec <= effectiveTime + 0.25) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active === -1 ? 0 : active;
+  }, [lyrics, effectiveTime]);
+
+  // Smoothly center the active lyric line inside the lyrics viewport only
+  useEffect(() => {
+    if (manualScrollPaused || activeLineIndex < 0) return;
+    const container = scrollRef.current;
+    const lineEl = lineRefs.current[activeLineIndex];
+    if (!container || !lineEl) return;
+
+    const targetTop =
+      lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
+    container.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: 'smooth',
+    });
+  }, [activeLineIndex, manualScrollPaused, isPlaying]);
+
+  const handleUserScrollIntent = () => {
+    if (!lyrics?.isSynced) return;
+    setManualScrollPaused(true);
+    if (resumeTimerRef.current !== null) {
+      window.clearTimeout(resumeTimerRef.current);
+    }
+    resumeTimerRef.current = window.setTimeout(() => {
+      setManualScrollPaused(false);
+    }, 4500);
+  };
+
+  const handleResync = () => {
+    setManualScrollPaused(false);
+    const container = scrollRef.current;
+    const lineEl = lineRefs.current[activeLineIndex];
+    if (container && lineEl) {
+      const targetTop =
+        lineEl.offsetTop - container.clientHeight / 2 + lineEl.clientHeight / 2;
+      container.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: 'smooth',
+      });
+    }
+  };
+
+  return (
+    <div
+      aria-label="Instagram-Style Synchronized Live Lyrics"
+      className="rk-glow-frame mt-5 overflow-hidden rounded-3xl border border-[var(--rk-border)] bg-gradient-to-b from-[var(--rk-surface-alt)]/85 via-[var(--rk-surface)]/75 to-[var(--rk-surface-alt)]/90 p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] sm:p-5"
+    >
+      <div className="flex items-center justify-between gap-3 border-b border-[var(--rk-border)] pb-3">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span
+            aria-hidden="true"
+            className={`h-2 w-2 rounded-full shrink-0 transition-transform ${
+              isPlaying && lyrics?.isSynced
+                ? 'bg-[var(--rk-accent)] animate-pulse shadow-[0_0_8px_var(--rk-accent)]'
+                : 'bg-[var(--rk-text-muted)]/50'
+            }`}
+          />
+          <div className="min-w-0">
+            <h2 className="text-xs font-bold tracking-[0.18em] text-[var(--rk-text)]">
+              LIVE LYRICS
+            </h2>
+            <p className="mt-0.5 truncate text-[11px] text-[var(--rk-text-muted)]">
+              {isLoading
+                ? 'Syncing lyric timestamps...'
+                : lyrics?.instrumental
+                  ? 'Instrumental recording'
+                  : lyrics?.isSynced
+                    ? 'Time-synced · Tap any line to jump'
+                    : lyrics && lyrics.plain.length > 0
+                      ? 'Full lyric sheet'
+                      : 'No lyric transcript archived for this stream'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2.5 shrink-0">
+          {manualScrollPaused && lyrics?.isSynced && (
+            <button
+              type="button"
+              onClick={handleResync}
+              className="rk-btn border border-[var(--rk-border-strong)] bg-[var(--rk-surface)] px-3 py-1 text-[11px] font-bold tracking-wider text-[var(--rk-text)] hover:border-[var(--rk-accent)] whitespace-nowrap"
+            >
+              RE-SYNC
+            </button>
+          )}
+          <span className="rk-btn border border-[var(--rk-border)] bg-[var(--rk-surface)]/80 px-2.5 py-1 font-mono text-[11px] font-medium tabular-nums text-[var(--rk-text-muted)] whitespace-nowrap">
+            {isLoading
+              ? 'Loading'
+              : lyrics?.isSynced
+                ? `${lyrics.synced.length} synced`
+                : lyrics && lyrics.plain.length > 0
+                  ? `${lyrics.plain.length} lines`
+                  : 'Audio only'}
+          </span>
+        </div>
+      </div>
+
+      <div
+        ref={scrollRef}
+        onWheel={handleUserScrollIntent}
+        onTouchMove={handleUserScrollIntent}
+        className={`relative mt-2 h-[240px] overflow-y-auto pr-1.5 rk-queue-scroll ${
+          lyrics?.isSynced && lyrics.synced.length > 0 ? 'rk-lyrics-stage-mask' : ''
+        }`}
+      >
+        {isLoading ? (
+          <div className="flex h-full flex-col justify-center space-y-3.5 px-3">
+            <div className="mx-auto h-4 w-2/3 animate-pulse rounded-full bg-[var(--rk-surface-alt)]" />
+            <div className="mx-auto h-6 w-4/5 animate-pulse rounded-full bg-[var(--rk-surface-alt)]" />
+            <div className="mx-auto h-4 w-3/5 animate-pulse rounded-full bg-[var(--rk-surface-alt)]" />
+          </div>
+        ) : lyrics?.isSynced && lyrics.synced.length > 0 ? (
+          <div className="space-y-2 py-[76px]">
+            {lyrics.synced.map((line, idx) => {
+              const isActive = idx === activeLineIndex;
+              const distance = Math.abs(idx - activeLineIndex);
+              const isNeighbor = distance === 1;
+              const isPast = idx < activeLineIndex;
+              const canSeek = Boolean(
+                track && line.timeSec < (duration || track.durationSec) - 1
+              );
+
+              return (
+                <button
+                  key={`${line.timeSec}-${idx}`}
+                  ref={(el) => {
+                    lineRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  onClick={() => {
+                    if (canSeek) onSeek(line.timeSec);
+                  }}
+                  className={`group flex w-full items-center justify-between gap-3 rounded-2xl border px-4 py-2.5 text-left transition-all duration-300 ease-out ${
+                    canSeek ? 'cursor-pointer' : 'cursor-default'
+                  } ${
+                    isActive
+                      ? 'scale-[1.01] border-[var(--rk-accent)]/45 bg-[var(--rk-surface)]/95 text-[var(--rk-text)] shadow-[0_10px_28px_-14px_var(--rk-accent)]'
+                      : isNeighbor
+                        ? 'scale-[0.985] border-transparent text-[var(--rk-text-muted)] opacity-65 hover:border-[var(--rk-border)] hover:bg-[var(--rk-surface)]/55 hover:opacity-95'
+                        : isPast
+                          ? 'scale-[0.96] border-transparent text-[var(--rk-text-muted)] opacity-35 blur-[0.45px] hover:border-[var(--rk-border)] hover:bg-[var(--rk-surface)]/50 hover:opacity-90 hover:blur-none'
+                          : 'scale-[0.96] border-transparent text-[var(--rk-text-muted)] opacity-45 blur-[0.35px] hover:border-[var(--rk-border)] hover:bg-[var(--rk-surface)]/50 hover:opacity-95 hover:blur-none'
+                  }`}
+                >
+                  <div className="flex min-w-0 flex-1 items-center gap-3">
+                    <span
+                      aria-hidden="true"
+                      className={`h-5 w-[3px] shrink-0 rounded-full transition-all duration-300 ${
+                        isActive
+                          ? 'bg-[var(--rk-accent)] opacity-100 shadow-[0_0_8px_var(--rk-accent)]'
+                          : 'bg-[var(--rk-border-strong)] opacity-0 group-hover:opacity-40'
+                      }`}
+                    />
+                    <span
+                      className={`leading-snug transition-all duration-300 ${
+                        isActive
+                          ? 'text-[17px] font-extrabold tracking-tight sm:text-[19px]'
+                          : isNeighbor
+                            ? 'text-sm font-semibold sm:text-[15px]'
+                            : 'text-sm font-medium'
+                      }`}
+                    >
+                      {line.text}
+                    </span>
+                  </div>
+
+                  <span
+                    className={`font-mono text-[11px] tabular-nums shrink-0 transition-opacity ${
+                      isActive
+                        ? 'font-bold text-[var(--rk-accent)] opacity-100'
+                        : 'opacity-45 group-hover:opacity-80'
+                    }`}
+                  >
+                    {formatLyricStamp(line.timeSec)}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : lyrics && lyrics.plain.length > 0 ? (
+          <div className="space-y-2.5 px-2 py-4">
+            {lyrics.plain.map((line, idx) => (
+              <p
+                key={idx}
+                className="text-sm font-medium leading-relaxed text-[var(--rk-text)]/88"
+              >
+                {line}
+              </p>
+            ))}
+          </div>
+        ) : (
+          <div className="flex h-full items-center justify-center px-4 text-center text-xs text-[var(--rk-text-muted)]">
+            {lyrics?.instrumental
+              ? 'This track is marked as instrumental.'
+              : 'Live lyrics were not returned for this recording. Playback continues uninterrupted.'}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,504 @@
+import { KNOWN_HOOK_START_SEC } from '../data/catalog';
+import { LanguageOption, MoodOption, StreamTrack } from '../types/dj';
+
+const pageCache = new Map<string, { tracks: StreamTrack[]; totalAvailable: number }>();
+
+const JUNK_TITLE_PATTERNS = [
+  /\bkaraoke\b/i,
+  /\bringtone\b/i,
+  /\b8d\s*audio\b/i,
+  /\bslowed\b/i,
+  /\breverb\b/i,
+  /\bnightcore\b/i,
+  /\blofi\s*(mix|flip|version)\b/i,
+  /\b8-?bit\b/i,
+  /\b16-?bit\b/i,
+  /\btribute\s+to\b/i,
+  /\bcover\s+version\b/i,
+  /\bstatus\s+video\b/i,
+  /\bwhatsapp\s+status\b/i,
+  /\bbgm\s+ringtone\b/i,
+  /\binstrumental\b/i,
+];
+
+function isQualityTrack(title: string, durationSec: number): boolean {
+  if (durationSec < 60) return false;
+  return !JUNK_TITLE_PATTERNS.some((rx) => rx.test(title));
+}
+
+function buildDeterministicWaveform(seedText: string, bars = 64): number[] {
+  let hash = 2166136261;
+  for (let i = 0; i < seedText.length; i++) {
+    hash ^= seedText.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const result: number[] = [];
+  for (let i = 0; i < bars; i++) {
+    hash ^= hash << 13;
+    hash ^= hash >>> 17;
+    hash ^= hash << 5;
+    const norm = Math.abs(hash % 100) / 100;
+    const envelope = 0.45 + 0.55 * Math.sin((i / (bars - 1)) * Math.PI);
+    const height = Math.max(0.18, Math.min(1, (0.26 + norm * 0.74) * envelope));
+    result.push(height);
+  }
+  return result;
+}
+
+function computeHookStartSec(title: string, durationSec: number): number {
+  const clean = title.toLowerCase().replace(/\(.*?\)|\[.*?\]/g, '').trim();
+  for (const [key, hookSec] of Object.entries(KNOWN_HOOK_START_SEC)) {
+    if (clean.includes(key) && hookSec < durationSec - 14) {
+      return hookSec;
+    }
+  }
+  if (durationSec <= 45) {
+    return Math.max(4, Math.round(durationSec * 0.22));
+  }
+  // Anchor in the Chorus 1 vocal zone (~24% into full-length songs, skipping intros/interludes)
+  return Math.min(
+    Math.max(28, Math.round(durationSec * 0.24)),
+    Math.max(20, durationSec - 28)
+  );
+}
+
+interface BackendTrackItem {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  year: string;
+  language: string;
+  durationSec: number;
+  streamUrl: string;
+  source: 'JIOSAAVN' | 'AUDIUS';
+  playCount?: number;
+  audioQuality?: string;
+  artworkUrl?: string;
+}
+
+async function fetchFromFullBackend(
+  query: string,
+  page = 1,
+  limit = 25,
+  langHint = ''
+): Promise<{ tracks: StreamTrack[]; totalAvailable: number; rawCount: number }> {
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 8000);
+    const url = `/api/music/search?q=${encodeURIComponent(query)}&page=${page}&limit=${limit}&lang=${encodeURIComponent(
+      langHint
+    )}`;
+    const res = await fetch(url, { signal: controller.signal });
+    window.clearTimeout(timer);
+    if (!res.ok) return { tracks: [], totalAvailable: 0, rawCount: 0 };
+
+    const json = (await res.json()) as {
+      tracks?: BackendTrackItem[];
+      totalAvailable?: number;
+    };
+    const raw = json.tracks ?? [];
+    const totalAvailable = Number(json.totalAvailable) || raw.length;
+
+    const tracks: StreamTrack[] = [];
+    for (const item of raw) {
+      if (!item.streamUrl || !isQualityTrack(item.title, item.durationSec)) continue;
+      const hookStartSec = computeHookStartSec(item.title, item.durationSec);
+      const mainLineDurationSec = Math.min(
+        22,
+        Math.max(15, item.durationSec - hookStartSec)
+      );
+
+      tracks.push({
+        id: item.id,
+        title: item.title,
+        artist: item.artist,
+        album: item.album,
+        year: item.year,
+        language: item.language,
+        durationSec: item.durationSec,
+        hookStartSec,
+        mainLineDurationSec,
+        streamUrl: item.streamUrl,
+        source: item.source,
+        waveformBars: buildDeterministicWaveform(`${item.id}-${item.title}`),
+        audioQuality: item.audioQuality || '320 kbps Hi-Res',
+        artworkUrl: item.artworkUrl,
+      });
+    }
+
+    return {
+      tracks,
+      totalAvailable,
+      rawCount: raw.length,
+    };
+  } catch {
+    return { tracks: [], totalAvailable: 0, rawCount: 0 };
+  }
+}
+
+async function querySourcePool(
+  query: string,
+  page: number,
+  langHint: string
+): Promise<{ tracks: StreamTrack[]; totalAvailable: number; rawCount: number }> {
+  const key = `${query.toLowerCase()}::p${page}::l${langHint}`;
+  const cached = pageCache.get(key);
+  if (cached) return { ...cached, rawCount: cached.tracks.length };
+
+  const backendRes = await fetchFromFullBackend(query, page, 25, langHint);
+  pageCache.set(key, {
+    tracks: backendRes.tracks,
+    totalAvailable: backendRes.totalAvailable,
+  });
+  return backendRes;
+}
+
+function moodToQueryVariations(mood: MoodOption): string[] {
+  switch (mood) {
+    case 'OLD SONGS ARCHIVE':
+      return [
+        'kishore kumar lata mangeshkar hits',
+        'mohammed rafi retro hindi',
+        'asha bhosle rd burman classics',
+        '90s bollywood evergreen hits',
+      ];
+    case 'HINDI SAD SONGS':
+      return [
+        'arijit singh sad hindi',
+        'hindi heartbreak songs',
+        'b praak jubin nautiyal sad',
+        'mithoon emotional hindi hits',
+      ];
+    case 'WORKOUT':
+      return ['workout gym hindi punjabi', 'high energy dance bass', 'workout pump hits'];
+    case 'RETRO':
+      return ['retro classic bollywood hits', '90s evergreen hindi', 'golden era classics'];
+    case 'SUFI':
+      return ['sufi bollywood hits', 'rahat fateh ali khan sufi', 'qawwali bollywood'];
+    case 'ROMANTIC':
+      return ['romantic hindi love songs', 'evergreen romantic bollywood', 'arijit singh romantic'];
+    case 'DANCE':
+      return ['bollywood dance party songs', 'hindi club dance hits', 'punjabi dance floor'];
+    case 'PARTY':
+      return ['bollywood party hits', 'top party anthems hindi', 'punjabi party mix'];
+    case 'SAD':
+      return ['sad emotional songs hindi', 'heartbreak hindi songs', 'soulful sad songs'];
+  }
+}
+
+function languageToQueryVariations(lang: LanguageOption): string[] {
+  switch (lang) {
+    case 'HINDI':
+      return ['hindi bollywood hits', 'bollywood top songs', 'hindi film hits', 'arijit singh pritam'];
+    case 'PUNJABI':
+      return ['punjabi hits', 'diljit dosanjh punjabi', 'karan aujla ap dhillon', 'bhangra party'];
+    case 'ENGLISH':
+      return ['english pop dance', 'electronic pop hits', 'club workout pop', 'indie dance pop'];
+    case 'TAMIL / TELUGU':
+      return ['tamil hits', 'telugu hits', 'anirudh ar rahman tamil', 'tollywood mass hits'];
+    case 'HARYANVI / BHOJPURI':
+      return ['haryanvi dj hits', 'bhojpuri party songs', 'sapna choudhary pawan singh'];
+    case 'GARBA / GUJARATI':
+      return ['gujarati garba hits', 'dandiya navratri garba', 'aditya gadhvi falguni'];
+  }
+}
+
+export interface SetQueryParams {
+  languages: LanguageOption[];
+  moods: MoodOption[];
+  artists: string[];
+}
+
+interface TaggedQuery {
+  query: string;
+  strictArtist: boolean;
+}
+
+function buildRotatingQueries(params: SetQueryParams): {
+  queries: TaggedQuery[];
+  langHint: string;
+} {
+  const langs =
+    params.languages.length > 0 ? params.languages : (['HINDI'] as LanguageOption[]);
+  const moods =
+    params.moods.length > 0 ? params.moods : (['PARTY'] as MoodOption[]);
+  const artists = params.artists;
+
+  const isEnglishOnly = langs.length === 1 && langs[0] === 'ENGLISH';
+  const langHint = isEnglishOnly ? 'ENGLISH' : langs[0] ?? 'HINDI';
+
+  const queries: TaggedQuery[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (q: string, strictArtist: boolean) => {
+    const key = q.toLowerCase().trim();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    queries.push({ query: q, strictArtist });
+  };
+
+  if (artists.length > 0) {
+    const moodHints = moods.slice(0, 3).map((m) =>
+      m === 'OLD SONGS ARCHIVE'
+        ? 'classic'
+        : m === 'HINDI SAD SONGS'
+          ? 'sad'
+          : m.toLowerCase()
+    );
+
+    for (const artist of artists) {
+      pushUnique(`${artist}`, true);
+      for (const hint of moodHints) {
+        pushUnique(`${artist} ${hint}`, true);
+      }
+      pushUnique(`${artist} hits`, true);
+      pushUnique(`${artist} songs`, true);
+    }
+  }
+
+  for (const lang of langs) {
+    const langVars = languageToQueryVariations(lang);
+    for (const mood of moods) {
+      const moodVars = moodToQueryVariations(mood);
+      if (mood === 'OLD SONGS ARCHIVE' || mood === 'HINDI SAD SONGS') {
+        moodVars.forEach((mv) => pushUnique(mv, false));
+      } else {
+        for (const lv of langVars.slice(0, 2)) {
+          for (const mv of moodVars.slice(0, 2)) {
+            pushUnique(`${lv} ${mv}`, false);
+          }
+        }
+      }
+    }
+    langVars.forEach((lv) => pushUnique(lv, false));
+  }
+
+  return {
+    queries,
+    langHint,
+  };
+}
+
+export async function fetchCuratedRealTracksPage(
+  params: SetQueryParams,
+  page = 1,
+  existingIds: Set<string> = new Set(),
+  existingTitles: Set<string> = new Set()
+): Promise<{ tracks: StreamTrack[]; totalAvailable: number; hasMore: boolean }> {
+  const { queries, langHint } = buildRotatingQueries(params);
+  if (queries.length === 0) {
+    return { tracks: [], totalAvailable: 0, hasMore: false };
+  }
+
+  const queriesPerPage = 2;
+  const startSlot = (page - 1) * queriesPerPage;
+  const rotationRound = Math.floor(startSlot / queries.length);
+  const apiPage = rotationRound + 1;
+
+  if (apiPage > 8) {
+    return { tracks: [], totalAvailable: existingIds.size, hasMore: false };
+  }
+
+  const pageQueries: TaggedQuery[] = [];
+  for (let i = 0; i < queriesPerPage; i++) {
+    pageQueries.push(queries[(startSlot + i) % queries.length]);
+  }
+
+  const batches = await Promise.all(
+    pageQueries.map((item) => querySourcePool(item.query, apiPage, langHint))
+  );
+
+  const totalAvailable = batches.reduce(
+    (acc, b) => Math.max(acc, b.totalAvailable),
+    0
+  );
+
+  const interleaved: StreamTrack[] = [];
+  const seenIds = new Set(existingIds);
+  const seenTitles = new Set(existingTitles);
+
+  const maxLen = Math.max(0, ...batches.map((b) => b.tracks.length));
+
+  for (let row = 0; row < maxLen; row++) {
+    for (let col = 0; col < batches.length; col++) {
+      const track = batches[col].tracks[row];
+      if (!track) continue;
+      const normTitle = track.title
+        .toLowerCase()
+        .replace(/\(.*?\)|\[.*?\]/g, '')
+        .replace(/[^a-z0-9\s]/g, '')
+        .trim();
+
+      if (seenIds.has(track.id) || (normTitle && seenTitles.has(normTitle))) {
+        continue;
+      }
+
+      if (params.artists.length > 0 && pageQueries[col].strictArtist) {
+        const artistLower = track.artist.toLowerCase();
+        const matchesArtist = params.artists.some((a) => {
+          const parts = a.toLowerCase().split(/\s+/).filter((p) => p.length > 2);
+          return (
+            artistLower.includes(a.toLowerCase()) ||
+            parts.every((p) => artistLower.includes(p))
+          );
+        });
+        if (!matchesArtist) continue;
+      }
+
+      seenIds.add(track.id);
+      if (normTitle) seenTitles.add(normTitle);
+      interleaved.push(track);
+    }
+  }
+
+  // Fallback pass on page 1 if strict artist check was too narrow
+  if (page === 1 && interleaved.length < 12) {
+    for (const batch of batches) {
+      for (const track of batch.tracks) {
+        const normTitle = track.title
+          .toLowerCase()
+          .replace(/\(.*?\)|\[.*?\]/g, '')
+          .replace(/[^a-z0-9\s]/g, '')
+          .trim();
+        if (seenIds.has(track.id) || (normTitle && seenTitles.has(normTitle))) {
+          continue;
+        }
+        seenIds.add(track.id);
+        if (normTitle) seenTitles.add(normTitle);
+        interleaved.push(track);
+      }
+    }
+  }
+
+  const anyRawResults = batches.some((b) => b.rawCount > 0);
+  const nextRound = Math.floor((startSlot + queriesPerPage) / queries.length) + 1;
+
+  return {
+    tracks: interleaved,
+    totalAvailable: Math.max(totalAvailable, interleaved.length),
+    hasMore: anyRawResults || nextRound <= 8,
+  };
+}
+
+const SMART_KEYWORD_SYNONYMS: Record<string, string[]> = {
+  gym: ['workout', 'pump', 'high energy', 'fitness'],
+  workout: ['gym', 'pump', 'energy', 'running'],
+  chill: ['acoustic', 'romantic', 'unplugged', 'soft'],
+  rain: ['monsoon', 'romantic', 'barish', 'sawan'],
+  drive: ['night drive', 'road trip', 'synth', 'punjabi'],
+  heartbreak: ['sad', 'bewafa', 'emotional', 'dard'],
+  sad: ['heartbreak', 'emotional', 'dard', 'breakup'],
+  retro: ['classic', '90s', '80s', 'old', 'kishore', 'rafi'],
+  old: ['retro', 'classic', 'evergreen', '90s', 'golden'],
+  '90s': ['retro', 'evergreen', 'kumar sanu', 'alka yagnik', 'udit narayan'],
+  club: ['party', 'dance', 'dj', 'bass'],
+  party: ['dance', 'club', 'celebration', 'dj'],
+  love: ['romantic', 'ishq', 'pyaar', 'duet'],
+  sufi: ['qawwali', 'rahat', 'nusrat', 'maula'],
+  english: ['english', 'pop', 'electronic', 'billboard'],
+  punjabi: ['punjabi', 'diljit', 'karan aujla', 'bhangra'],
+};
+
+export const SMART_KEYWORD_CHIPS = [
+  '90s retro hits',
+  'arijit romantic',
+  'gym bass party',
+  'sufi rain',
+  'punjabi drive',
+];
+
+function expandSmartSearchQuery(rawQuery: string): {
+  expandedQuery: string;
+  langHint: string;
+} {
+  const tokens = rawQuery
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+
+  let langHint = '';
+  if (tokens.includes('english') || tokens.includes('pop') || tokens.includes('edm')) {
+    langHint = 'ENGLISH';
+  } else if (tokens.includes('punjabi')) {
+    langHint = 'PUNJABI';
+  } else if (tokens.includes('tamil') || tokens.includes('telugu')) {
+    langHint = 'TAMIL / TELUGU';
+  } else if (tokens.includes('hindi')) {
+    langHint = 'HINDI';
+  }
+
+  const additions: string[] = [];
+  for (const tok of tokens) {
+    const mapped = SMART_KEYWORD_SYNONYMS[tok];
+    if (mapped && mapped.length > 0 && additions.length < 2) {
+      additions.push(mapped[0]);
+    }
+  }
+
+  const combined = [...tokens, ...additions.filter((a) => !tokens.includes(a))];
+  return {
+    expandedQuery: combined.join(' ').trim() || rawQuery.trim(),
+    langHint,
+  };
+}
+
+/**
+ * Multi-token smart keyword matcher across title, artist, album, year, language, and mood hints.
+ */
+export function matchesSmartKeywords(track: StreamTrack, query: string): boolean {
+  const clean = query.trim().toLowerCase();
+  if (!clean) return true;
+  const tokens = clean.split(/\s+/).filter(Boolean);
+  const haystack = `${track.title} ${track.artist} ${track.album} ${track.year} ${track.language}`.toLowerCase();
+
+  return tokens.every((tok) => {
+    if (haystack.includes(tok)) return true;
+    const aliases = SMART_KEYWORD_SYNONYMS[tok];
+    if (aliases) {
+      return aliases.some((alias) => haystack.includes(alias));
+    }
+    if (tok === '90s' && /^199\d$/.test(track.year)) return true;
+    if (tok === '80s' && /^198\d$/.test(track.year)) return true;
+    if (tok === '2000s' && /^200\d$/.test(track.year)) return true;
+    return false;
+  });
+}
+
+export async function searchRealTracksDirect(query: string): Promise<StreamTrack[]> {
+  if (!query.trim()) return [];
+  const { expandedQuery, langHint } = expandSmartSearchQuery(query.trim());
+  const [directRes, smartRes] = await Promise.all([
+    querySourcePool(query.trim(), 1, langHint),
+    expandedQuery !== query.trim().toLowerCase()
+      ? querySourcePool(expandedQuery, 1, langHint)
+      : Promise.resolve({ tracks: [] as StreamTrack[], totalAvailable: 0, rawCount: 0 }),
+  ]);
+
+  const seen = new Set<string>();
+  const combined: StreamTrack[] = [];
+  for (const t of [...directRes.tracks, ...smartRes.tracks]) {
+    if (!seen.has(t.id)) {
+      seen.add(t.id);
+      combined.push(t);
+    }
+  }
+  return combined;
+}
+
+/**
+ * Upgrades any legacy 30-second cached track to its full-length stream when FULL TRACK is active.
+ */
+export async function resolveFullLengthTrack(
+  track: StreamTrack
+): Promise<StreamTrack | null> {
+  if (track.durationSec >= 60 && !track.streamUrl.includes('itunes.apple.com')) {
+    return track;
+  }
+  const cleanTitle = track.title.replace(/\(.*?\)|\[.*?\]/g, '').trim();
+  const primaryArtist = track.artist.split(/[,&]/)[0]?.trim() ?? '';
+  const results = await searchRealTracksDirect(`${cleanTitle} ${primaryArtist}`.trim());
+  const match =
+    results.find((r) => r.durationSec >= 60) ?? null;
+  return match;
+}
